@@ -203,6 +203,12 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, level="moyen", myste
         if not small.any():
             break
         reg, col = _merge(reg, col, small)
+    # Palette garantie : uniquement les couleurs réellement présentes, renumérotées
+    used = np.unique(col)
+    remap = np.full(int(col.max()) + 1, -1, np.int16)
+    remap[used] = np.arange(len(used))
+    col = remap[col]
+    palette = palette[used]
     xs, ys, rad, bnd = _label_points(reg)
     return dict(pix=col[reg].astype(np.uint8), col=col, palette=palette, xs=xs, ys=ys, rad=rad,
                 boundary=bnd, W=W, H=H, min_px=min_px)
