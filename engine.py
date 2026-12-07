@@ -10,11 +10,19 @@ from skimage.color import rgb2lab, lab2rgb, deltaE_ciede2000
 # Niveaux de détail : couleurs, taille des fragments (px @300dpi), police mini (pt)
 # Niveau de détail : taille des fragments (px @300 dpi) et taille mini des chiffres (pt)
 LEVELS = {
-    "Simple":   dict(cell=130, min_pt=9.0),
-    "Medium":   dict(cell=95,  min_pt=7.5),
-    "Detailed": dict(cell=72,  min_pt=6.5),
-    "Expert":   dict(cell=56,  min_pt=5.5),
+    "Simple":   dict(cell=130),
+    "Medium":   dict(cell=95),
+    "Detailed": dict(cell=72),
+    "Expert":   dict(cell=56),
 }
+# Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
+HALF_DIAG = {1: 0.50, 2: 0.74}
+SHRINK_MIN = 0.75     # une couleur rare peut avoir un numéro jusqu'à 75 % de la taille choisie
+
+
+def need_radius(n_digits, font_px, line_px):
+    """Rayon libre nécessaire pour qu'un numéro tienne entier, sans toucher aucun trait."""
+    return HALF_DIAG[n_digits] * font_px + line_px / 2.0 + 3.0
 DPI = 300
 MIN_DE = 10.0   # écart minimum (CIEDE2000) entre deux couleurs de la palette : aucun doublon
 
@@ -150,7 +158,7 @@ def _adjacency(reg, n):
     return nbrs
 
 
-def _merge(reg, col, small_mask, floor=0):
+def _merge(reg, col, small_mask, floor=0, lab=None):
     """Fusionne les petites régions : d'abord avec un voisin de même couleur, sinon le plus long bord.
     Une couleur rare (bouche, yeux...) garde toujours sa plus grande zone : elle ne disparaît jamais."""
     n = int(reg.max()) + 1
@@ -181,7 +189,12 @@ def _merge(reg, col, small_mask, floor=0):
             q = find(nb)
             if q == r:
                 continue
-            score = ln + (10 ** 9 if col[q] == col[r] else 0)
+            if col[q] == col[r]:
+                score = 10 ** 9 + ln
+            elif lab is not None:     # couleur voisine la plus proche d'abord : l'image reste fidèle
+                score = ln / (1.0 + float(np.linalg.norm(lab[col[q]] - lab[col[r]])) ** 2)
+            else:
+                score = ln
             if score > bscore:
                 best, bscore = q, score
         if best is None:
@@ -193,6 +206,30 @@ def _merge(reg, col, small_mask, floor=0):
     roots = np.array([find(i) for i in range(n)])
     uniq, newid = np.unique(roots, return_inverse=True)
     return newid[reg].astype(np.int32), col[uniq]
+
+
+def _open(reg, col, rr):
+    """Supprime les passages étroits et les fines lanières : une partie plus fine que les traits
+    paraîtrait fermée et sans numéro. Chaque pixel reprend la zone « solide » la plus proche."""
+    from scipy.ndimage import distance_transform_edt
+    b = _boundary(reg)
+    b[0, :] = b[-1, :] = True
+    b[:, 0] = b[:, -1] = True
+    dist = cv2.distanceTransform((~b).astype(np.uint8), cv2.DIST_L2, 5)
+    core = dist > rr
+    if not core.any():
+        return reg, col
+    _, (iy, ix) = distance_transform_edt(~core, return_indices=True)
+    lab = reg[iy, ix]
+    # re-découpage en composantes connexes : une zone coupée en deux devient deux zones
+    comb = lab.astype(np.int64)
+    new = sk_label(comb, background=-1, connectivity=1).astype(np.int32)
+    if new.min() == 1:
+        new -= 1
+    n = int(new.max()) + 1
+    ncol = np.zeros(n, np.int16)
+    ncol[new.ravel()] = col[lab.ravel()]
+    return new, ncol
 
 
 def _boundary(reg):
@@ -218,7 +255,8 @@ def _label_points(reg):
     return xs, ys, flat_d[idx], b
 
 
-def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="Medium", mystery=True, seed=0):
+def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="Medium", mystery=True,
+            seed=0, num_pt=7.0, line_px=3):
     p = dict(LEVELS[level], k=n_colors)
     img = img.convert("RGB")
     W, H = _fit(img, box_w_px, box_h_px)
@@ -240,18 +278,36 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
     col = np.zeros(n, np.int16)
     col[reg.ravel()] = col_map.ravel()
 
-    min_px = p["min_pt"] * DPI / 72.0
-    r_min = min_px / 1.5
-    min_area = np.pi * r_min ** 2 * 1.6
+    fpx = num_pt * DPI / 72.0
+    r2 = need_radius(2, fpx, line_px)
+    min_area = np.pi * r2 ** 2 * 1.3
     area = np.bincount(reg.ravel(), minlength=n)
-    reg, col = _merge(reg, col, area < min_area, floor=min_area * 0.18)
-    for _ in range(3):
+    lab = rgb2lab(palette[None, :, :].astype(np.float64) / 255.0)[0]
+    reg, col = _merge(reg, col, area < min_area, floor=min_area * 0.18, lab=lab)
+
+    def needs(c):
+        # numéros définitifs : les couleurs sont renumérotées à la fin, on prend le pire cas (2 chiffres si > 9 couleurs)
+        nd = 2 if k > 9 else 1
+        return need_radius(nd, fpx, line_px)
+
+    rr = line_px / 2.0 + 2.5
+    reg, col = _open(reg, col, rr)
+    for it in range(8):
+        if it in (3, 6):
+            reg, col = _open(reg, col, rr)
         xs, ys, rad, _b = _label_points(reg)
-        small = rad < r_min
+        need = needs(col)
+        last = it >= 5
+        small = rad < (need if last else need)
         if not small.any():
             break
-        reg, col = _merge(reg, col, small, floor=min_area * 0.18)
-    # Palette garantie : uniquement les couleurs réellement présentes, renumérotées
+        # couleurs rares : on accepte un numéro réduit (75 %) tant qu'il tient ; sinon fusion obligatoire
+        floor = 0 if last else min_area * 0.18
+        if last:
+            small = rad < need * SHRINK_MIN + (1 - SHRINK_MIN) * (line_px / 2.0 + 3.0)
+            reg, col = _merge_force(reg, col, small, lab=lab)
+        else:
+            reg, col = _merge(reg, col, small, floor=floor, lab=lab)
     used = np.unique(col)
     remap = np.full(int(col.max()) + 1, -1, np.int16)
     remap[used] = np.arange(len(used))
@@ -259,7 +315,47 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
     palette = palette[used]
     xs, ys, rad, bnd = _label_points(reg)
     return dict(pix=col[reg].astype(np.uint8), col=col, palette=palette, xs=xs, ys=ys, rad=rad,
-                boundary=bnd, W=W, H=H, min_px=min_px)
+                boundary=bnd, W=W, H=H, font_px=fpx, line_px=line_px)
+
+
+def _merge_force(reg, col, small_mask, lab=None):
+    """Fusion sans exception (dernier recours) : même couleur d'abord, sinon le plus long bord."""
+    n = int(reg.max()) + 1
+    area = np.bincount(reg.ravel(), minlength=n)
+    nbrs = _adjacency(reg, n)
+    parent = np.arange(n)
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for r in np.argsort(area):
+        if not small_mask[r] or find(r) != r:
+            continue
+        best, bscore = None, -1
+        for nb, ln in nbrs[r].items():
+            q = find(nb)
+            if q == r:
+                continue
+            if col[q] == col[r]:
+                score = 10 ** 9 + ln
+            elif lab is not None:     # couleur voisine la plus proche d'abord : l'image reste fidèle
+                score = ln / (1.0 + float(np.linalg.norm(lab[col[q]] - lab[col[r]])) ** 2)
+            else:
+                score = ln
+            if score > bscore:
+                best, bscore = q, score
+        if best is None:
+            continue
+        parent[r] = best
+        area[best] += area[r]
+        for nb, ln in nbrs[r].items():
+            nbrs[best][nb] = nbrs[best].get(nb, 0) + ln
+    roots = np.array([find(i) for i in range(n)])
+    uniq, newid = np.unique(roots, return_inverse=True)
+    return newid[reg].astype(np.int32), col[uniq]
 
 
 def line_image(res, width_px=3, gray=70):
@@ -275,10 +371,12 @@ def line_image(res, width_px=3, gray=70):
 
 
 def font_px(res, i):
-    r = res["rad"][i]
+    """Taille uniforme ; réduite (75 % mini) uniquement si la zone est étroite. Le numéro ne touche jamais un trait."""
+    f = res["font_px"]
     nd = len(str(int(res["col"][i]) + 1))
-    s = r * (1.5 if nd == 1 else 1.15)
-    return float(min(max(s, res["min_px"] * 0.75), res["min_px"] * 1.25))
+    clear = res["rad"][i] - res["line_px"] / 2.0 - 3.0
+    fit = clear / HALF_DIAG[nd]
+    return float(max(min(f, fit), 1.0))
 
 
 def solution_image(res):

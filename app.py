@@ -7,7 +7,7 @@ import gc
 import streamlit as st
 from PIL import Image, ImageOps
 from engine import process
-from render import BOOK_SIZES, picture_box_px, build_outputs, to_color_page, solution_page, preview
+from render import BOOK_SIZES, picture_box_px, pal_rows, build_outputs, to_color_page, solution_page, preview
 import auth
 
 LANGUAGES = {"EN": "English", "FR": "Français", "DE": "Deutsch", "ES": "Español", "IT": "Italiano"}
@@ -82,8 +82,17 @@ with st.sidebar:
                             format_func=lambda x: f"{x} Colors")
     st.caption("Maximum. Les couleurs trop proches sont fusionnées : jamais deux couleurs identiques dans la palette.")
     st.divider()
-    st.subheader("✏️ Line Thickness")
-    line = st.select_slider("line", ["Thin", "Medium", "Bold"], value="Medium", label_visibility="collapsed")
+    st.subheader("✏️ Lines")
+    line_mm = st.slider("Line width (mm)", 0.15, 0.50, 0.25, 0.05,
+                        help="Épaisseur réelle des traits sur le livre imprimé")
+    line_color = st.radio("Line color", ["Light gray", "Dark gray", "Black"], index=1, horizontal=True)
+    st.divider()
+    st.subheader("🔢 Numbers")
+    num_size = st.select_slider("Number size (pt)", ["Auto", 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 9.0, 10.0],
+                                value="Auto",
+                                help="Auto = taille adaptée au Grid Size. Chaque numéro tient entier dans sa zone : "
+                                     "aucun trait ne le touche.")
+    num_color = st.radio("Number color", ["Light gray", "Dark gray", "Black"], index=1, horizontal=True)
     st.divider()
     st.subheader("Solution")
     with_solution = st.toggle("Add the solution page", value=True,
@@ -95,16 +104,22 @@ with st.sidebar:
     st.divider()
     book_title = st.text_input("Book Title", "My Color by Number")
 
-LINE_W = {"Thin": 2, "Medium": 3, "Bold": 5}[line]
+AUTO_PT = {"Simple": 8.0, "Medium": 7.0, "Detailed": 6.0, "Expert": 5.5}
+NUM_PT = AUTO_PT[grid_preset] if num_size == "Auto" else float(num_size)
+LINE_PX = max(1, int(round(line_mm / 25.4 * 300)))
+ss.setdefault("seeds", {})
 
 
 @st.cache_data(show_spinner=False, max_entries=24)
-def run(data: bytes, book, n_colors, level, mystery):
+def run(data: bytes, book, n_colors, level, mystery, seed, num_pt, line_px):
     img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
-    bw, bh = picture_box_px(book)
+    bw, bh = picture_box_px(book, n_colors)
     if (img.width > img.height * 1.1) and bh > bw:   # paysage sur page portrait : pivoté pour remplir
         img = img.rotate(90, expand=True)
-    return process(img, bw, bh, n_colors=n_colors, level=level, mystery=mystery)
+    res = process(img, bw, bh, n_colors=n_colors, level=level, mystery=mystery, seed=seed,
+                  num_pt=num_pt, line_px=line_px)
+    res["pal_rows"] = pal_rows(n_colors)
+    return res
 
 
 tab_names = ["🎨 Generator", "👑 Admin"] if ss.user["admin"] else ["🎨 Generator"]
@@ -127,24 +142,28 @@ with tabs[0]:
 **Settings applied to all images:**
 Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colors}` · Solution `{"on" if with_solution else "off"}` · Language `{language}`
 """)
+        seeds = [ss.seeds.get(f.name, 0) for f in uploaded_files]
         key = (tuple((f.name, f.size) for f in uploaded_files), book_size, grid_preset, style, n_colors,
-               line, with_solution, language, book_title)
+               line_mm, line_color, num_size, num_color, with_solution, language, book_title, tuple(seeds))
         label = "🚀 Generate" if n_imgs == 1 else f"🚀 Generate 1 PDF with all {n_imgs} images"
-        if st.button(label, type="primary", width="stretch"):
+        clicked = st.button(label, type="primary", width="stretch")
+        if clicked or ss.pop("autogen", False):
             progress = st.progress(0, text="Processing image...")
             results = []
             for i, uf in enumerate(uploaded_files):
                 progress.progress(int(i / n_imgs * 70), text=f"Processing {uf.name} ({i + 1}/{n_imgs})...")
-                results.append(run(uf.getvalue(), book_size, n_colors, grid_preset, style == "mystery"))
+                results.append(run(uf.getvalue(), book_size, n_colors, grid_preset, style == "mystery",
+                                   seeds[i], NUM_PT, LINE_PX))
             progress.progress(75, text="Generating PDF...")
-            pdf, zp = build_outputs(results, [f.name for f in uploaded_files], book=book_size, line_w=LINE_W,
+            pdf, zp = build_outputs(results, [f.name for f in uploaded_files], book=book_size,
+                                    line_color=line_color, num_color=num_color,
                                     lang=language, with_solution=with_solution, title=book_title,
                                     progress=lambda k: progress.progress(75 + int(k / n_imgs * 24),
                                                                          text="Generating PDF..."))
             thumbs = []
             for res, uf in zip(results, uploaded_files):
-                tc = preview(to_color_page(res, book_size, LINE_W), 700)
-                so = preview(solution_page(res, book_size, language), 700) if with_solution else None
+                tc = preview(to_color_page(res, book_size, line_color, num_color), 900)
+                so = preview(solution_page(res, book_size, language), 900) if with_solution else None
                 thumbs.append((uf.name, tc, so, len(res["palette"]), len(res["xs"])))
             progress.progress(100, text="Done!")
             ss.out = dict(key=key, pdf=pdf, zip=zp, thumbs=thumbs, n=n_imgs)
@@ -163,7 +182,13 @@ Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colo
                                mime="application/zip", width="stretch")
             for name, tc, so, nc, nz in out["thumbs"]:
                 st.divider()
-                st.markdown(f"**{name}** · {nc} colors · {nz} zones")
+                h1, h2 = st.columns([3, 1])
+                h1.markdown(f"**{name}** · {nc} colors · {nz} zones")
+                if h2.button("🔀 Re-cut", key=f"recut_{name}", width="stretch",
+                             help="Nouveau découpage pour cette image (les autres ne changent pas)"):
+                    ss.seeds[name] = ss.seeds.get(name, 0) + 1
+                    ss.autogen = True
+                    st.rerun()
                 c1, c2 = st.columns(2)
                 with c1:
                     st.subheader("🖤 To Color (B&W)")
