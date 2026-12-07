@@ -1,0 +1,8 @@
+streamlit>=1.36
+numpy
+opencv-python-headless
+scikit-learn
+scikit-image
+scipy
+reportlab
+pillow>=10.1
