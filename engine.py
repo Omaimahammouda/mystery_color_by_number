@@ -18,12 +18,12 @@ LEVELS = {
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
 INK = 0               # identifiant réservé aux traits noirs du dessin
-SHRINK_MIN = 0.75     # une couleur rare peut avoir un numéro jusqu'à 75 % de la taille choisie
+SHRINK_MIN = 0.70     # une zone fine (lettre, œil...) peut avoir un numéro réduit jusqu'à 70 % plutôt que disparaître
 
 
 def need_radius(n_digits, font_px, line_px):
     """Rayon libre nécessaire pour qu'un numéro tienne entier, sans toucher aucun trait."""
-    return HALF_DIAG[n_digits] * font_px + line_px / 2.0 + 3.0
+    return HALF_DIAG[n_digits] * font_px + line_px / 2.0 + 5.0
 DPI = 300
 MIN_DE = 10.0   # écart minimum (CIEDE2000) entre deux couleurs de la palette : aucun doublon
 
@@ -159,19 +159,12 @@ def _adjacency(reg, n):
     return nbrs
 
 
-def _merge(reg, col, small_mask, floor=0, lab=None):
-    """Fusionne les petites régions : d'abord avec un voisin de même couleur, sinon le plus long bord.
-    Une couleur rare (bouche, yeux...) garde toujours sa plus grande zone : elle ne disparaît jamais."""
+def _merge(reg, col, small_mask, protect=None, lab=None):
+    """Fusionne les petites zones : d'abord avec une voisine de même couleur, sinon avec la couleur voisine la plus proche.
+    Une zone protégée (son numéro tient en taille réduite) ne change jamais de couleur : lettres, yeux, détails restent."""
     n = int(reg.max()) + 1
     area = np.bincount(reg.ravel(), minlength=n)
-    col_area = np.bincount(col.astype(int), weights=area, minlength=int(col.max()) + 1)
-    col_area[col[INK]] = np.inf
-    rare = col_area[col] < 0.03 * area.sum()
-    biggest = np.zeros(n, bool)
-    for c in np.unique(col):
-        idx = np.nonzero(col == c)[0]
-        biggest[idx[np.argmax(area[idx])]] = True
-    keep = rare & (biggest | (area >= floor))
+    keep = protect if protect is not None else np.zeros(n, bool)
     nbrs = _adjacency(reg, n)
     parent = np.arange(n)
 
@@ -273,17 +266,22 @@ def _label_points(reg):
 
 
 def _ink_mask(arr, W, H):
-    """Fins traits noirs du dessin (contour de la bouche, des yeux...) : imprimés comme des lignes."""
+    """Vrais traits noirs du dessin seulement (contour de la bouche, des yeux...) : noir neutre, fin et allongé.
+    Les zones simplement foncées et colorées (bleu nuit, vert sapin...) restent des zones à colorier."""
     rgb = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA)
-    L = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[:, :, 0]
-    dark = (L < 70).astype(np.uint8)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.int16)
+    L, A, B = lab[:, :, 0], lab[:, :, 1] - 128, lab[:, :, 2] - 128
+    dark = ((L < 62) & (np.hypot(A, B) < 22)).astype(np.uint8)
     ks = max(9, int(round(W / 180)))
     thick = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks)))
     thick = cv2.dilate(thick, np.ones((3, 3), np.uint8))
     thin = (dark & (1 - thick)).astype(np.uint8)
     n, lbl, stats, _ = cv2.connectedComponentsWithStats(thin, 8)
     keep = np.zeros(n, bool)
-    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= 80
+    if n > 1:
+        w, h, a = stats[1:, cv2.CC_STAT_WIDTH], stats[1:, cv2.CC_STAT_HEIGHT], stats[1:, cv2.CC_STAT_AREA]
+        span = np.maximum(w, h)
+        keep[1:] = (span >= max(40, W * 0.018)) & (a <= span * ks * 1.2)   # long et fin = un vrai trait
     return keep[lbl]
 
 
@@ -316,9 +314,11 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
     lab = np.vstack([lab, [[0.0, 0.0, 0.0]]])
     nd = 2 if k > 9 else 1
     need = need_radius(nd, fpx, line_px)
+    need_min = need_radius(nd, fpx * SHRINK_MIN, line_px)
     min_area = np.pi * need_radius(2, fpx, line_px) ** 2 * 1.3
     area = np.bincount(reg.ravel(), minlength=n)
-    reg, col = _merge(reg, col, area < min_area, floor=min_area * 0.18, lab=lab)
+    _x, _y, rad0, _b = _label_points(reg)
+    reg, col = _merge(reg, col, area < min_area, protect=rad0 >= need_min, lab=lab)
 
     rr = line_px / 2.0 + 2.5
     reg, col = _open(reg, col, rr)
@@ -330,21 +330,55 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
         small[INK] = False
         if not small.any():
             break
-        if it >= 5:   # dernier recours : seules les couleurs rares gardent un numéro réduit (75 %)
-            small = rad < need * SHRINK_MIN + (1 - SHRINK_MIN) * (line_px / 2.0 + 3.0)
+        protect = rad >= need_min
+        if it >= 5:   # dernier recours : une zone où même le numéro réduit ne tient pas est fusionnée
+            small = rad < need_min
             small[INK] = False
             reg, col = _merge_force(reg, col, small, lab=lab)
         else:
-            reg, col = _merge(reg, col, small, floor=min_area * 0.18, lab=lab)
+            reg, col = _merge(reg, col, small, protect=protect, lab=lab)
+    # formes en grande partie perdues (ex. petit texte illisible) : on retire aussi les morceaux restants,
+    # un détail à moitié coupé ferait plus d'effet qu'un détail absent
+    orig = sk_label(col_map.astype(np.int32) + 1, background=0, connectivity=1)
+    cur = col[reg]
+    same = (cur == col_map) & (reg != INK)
+    notink = (reg != INK).ravel()
+    tot = np.bincount(orig.ravel(), weights=notink)
+    kept = np.bincount(orig.ravel(), weights=same.ravel(), minlength=len(tot))
+    small_shape = tot < 25 * min_area
+    lost = ((kept < 0.4 * tot) | (small_shape & (kept < 0.6 * tot))) & (tot > 0)
+    # petites formes proches de même couleur = un mot / un motif : si le groupe est surtout perdu, tout le groupe part
+    gap = max(9, int(W * 0.012))
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap, gap))
+    for c in np.unique(col_map):
+        m = (col_map == c) & small_shape[orig] & (reg != INK)
+        if not m.any():
+            continue
+        grp = sk_label(cv2.dilate(m.astype(np.uint8), kern) > 0, connectivity=2)
+        g = np.where(m, grp, 0)
+        gt = np.bincount(g.ravel(), weights=m.ravel())
+        gk = np.bincount(g.ravel(), weights=(m & same).ravel(), minlength=len(gt))
+        bad_g = (gk < 0.6 * gt) & (gt > 0)
+        bad_g[0] = False
+        if bad_g.any():
+            lost[np.unique(orig[m & bad_g[g]])] = True
+    nreg = int(reg.max()) + 1
+    bad_px = np.bincount(reg.ravel(), weights=(same & lost[orig]).ravel(), minlength=nreg)
+    area_r = np.bincount(reg.ravel(), minlength=nreg)
+    bad = (bad_px > 0.5 * np.maximum(area_r, 1))
+    bad[INK] = False
+    if bad.any():
+        reg, col = _merge_force(reg, col, bad, lab=lab)
+        reg, col = _open(reg, col, rr)
     # dernières zones trop petites pour un numéro entier (enfermées par les traits du dessin) : remplies comme du trait
     xs, ys, rad, _b = _label_points(reg)
-    tiny = rad < need * SHRINK_MIN + (1 - SHRINK_MIN) * (line_px / 2.0 + 3.0)
+    tiny = rad < need_min
     tiny[INK] = False
     if tiny.any():
         lab_map = np.where(tiny[reg], INK, reg)
         reg, col = _relabel(lab_map, col)
         xs, ys, rad, _b = _label_points(reg)
-        tiny = rad < need * SHRINK_MIN + (1 - SHRINK_MIN) * (line_px / 2.0 + 3.0)
+        tiny = rad < need_min
         tiny[INK] = False
         if tiny.any():
             reg, col = _relabel(np.where(tiny[reg], INK, reg), col)
@@ -421,7 +455,7 @@ def font_px(res, i):
     """Taille uniforme ; réduite (75 % mini) uniquement si la zone est étroite. Le numéro ne touche jamais un trait."""
     f = res["font_px"]
     nd = len(str(int(res["col"][i]) + 1))
-    clear = res["rad"][i] - res["line_px"] / 2.0 - 3.0
+    clear = res["rad"][i] - res["line_px"] / 2.0 - 5.0
     fit = clear / HALF_DIAG[nd]
     return float(max(min(f, fit), 1.0))
 

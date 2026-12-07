@@ -10,7 +10,7 @@ from engine import process
 from render import BOOK_SIZES, picture_box_px, pal_rows, build_outputs, to_color_page, solution_page, preview
 import auth
 
-LANGUAGES = {"EN": "English", "FR": "Français", "DE": "Deutsch", "ES": "Español", "IT": "Italiano"}
+language = "EN"
 
 st.set_page_config(page_title="Mystery Color by Number", page_icon="🎨", layout="wide")
 st.markdown("""
@@ -98,10 +98,6 @@ with st.sidebar:
     with_solution = st.toggle("Add the solution page", value=True,
                               help="ON = une page solution en couleur après chaque page à colorier")
     st.divider()
-    st.subheader("🌍 Language")
-    language = st.selectbox("language", list(LANGUAGES), index=0, label_visibility="collapsed",
-                            format_func=lambda x: LANGUAGES[x], help="Langue des textes dans le PDF")
-    st.divider()
     book_title = st.text_input("Book Title", "My Color by Number")
 
 NUM_PT = float(num_pt)
@@ -139,11 +135,11 @@ with tabs[0]:
             st.caption(f"... and {n_imgs - 5} more")
         st.markdown(f"""
 **Settings applied to all images:**
-Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colors}` · Solution `{"on" if with_solution else "off"}` · Language `{language}`
+Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colors}` · Solution `{"on" if with_solution else "off"}`
 """)
         seeds = [ss.seeds.get(f.name, 0) for f in uploaded_files]
         key = (tuple((f.name, f.size) for f in uploaded_files), book_size, grid_preset, style, n_colors,
-               line_mm, line_color, keep_ink, num_pt, num_color, with_solution, language, book_title, tuple(seeds))
+               line_mm, line_color, keep_ink, num_pt, num_color, with_solution, book_title, tuple(seeds))
         label = "🚀 Generate" if n_imgs == 1 else f"🚀 Generate 1 PDF with all {n_imgs} images"
         clicked = st.button(label, type="primary", width="stretch")
         if clicked or ss.pop("autogen", False):

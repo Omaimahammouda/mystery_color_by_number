@@ -120,9 +120,6 @@ def solution_page(res, book="8.5x11", lang="FR"):
     page.paste(Image.fromarray(solution_image(res)), (x0, y0))
     d = ImageDraw.Draw(page)
     d.rectangle([x0, y0, x0 + res["W"] - 1, y0 + res["H"] - 1], outline=(40, 40, 40), width=4)
-    # mot « Solution » traduit : dans la marge haute s'il y a la place, sinon sous la palette (reste ≥ 0,25 po du bord)
-    f = _font(46, bold=True)
-    d.text((PW // 2, max(_px(0.36), y0 // 2 + _px(0.05))), SOLUTION_WORD[lang], fill=(30, 30, 30), font=f, anchor="mm")
     _palette_strip(d, res["palette"], m, PH - _px(BOTTOM_IN) - pal_h, PW - 2 * m, pal_h)
     return page
 
