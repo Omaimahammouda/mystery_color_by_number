@@ -83,16 +83,16 @@ with st.sidebar:
     st.caption("Maximum. Les couleurs trop proches sont fusionnées : jamais deux couleurs identiques dans la palette.")
     st.divider()
     st.subheader("✏️ Lines")
-    line_mm = st.slider("Line width (mm)", 0.15, 0.50, 0.25, 0.05,
+    line_mm = st.slider("Line width (mm)", 0.15, 0.50, 0.30, 0.05,
                         help="Épaisseur réelle des traits sur le livre imprimé")
-    line_color = st.radio("Line color", ["Light gray", "Dark gray", "Black"], index=1, horizontal=True)
+    line_color = st.color_picker("Line color", "#3A3A3A")
+    keep_ink = st.toggle("Keep black outlines of the drawing", value=True,
+                         help="ON = les fins traits noirs du dessin (bouche, yeux, contours) sont imprimés comme des lignes")
     st.divider()
     st.subheader("🔢 Numbers")
-    num_size = st.select_slider("Number size (pt)", ["Auto", 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 9.0, 10.0],
-                                value="Auto",
-                                help="Auto = taille adaptée au Grid Size. Chaque numéro tient entier dans sa zone : "
-                                     "aucun trait ne le touche.")
-    num_color = st.radio("Number color", ["Light gray", "Dark gray", "Black"], index=1, horizontal=True)
+    num_pt = st.slider("Number size (pt)", 5.0, 10.0, 6.5, 0.5,
+                       help="Chaque numéro tient entier dans sa zone : aucun trait ne le touche.")
+    num_color = st.color_picker("Number color", "#333333")
     st.divider()
     st.subheader("Solution")
     with_solution = st.toggle("Add the solution page", value=True,
@@ -104,20 +104,19 @@ with st.sidebar:
     st.divider()
     book_title = st.text_input("Book Title", "My Color by Number")
 
-AUTO_PT = {"Simple": 8.0, "Medium": 7.0, "Detailed": 6.0, "Expert": 5.5}
-NUM_PT = AUTO_PT[grid_preset] if num_size == "Auto" else float(num_size)
+NUM_PT = float(num_pt)
 LINE_PX = max(1, int(round(line_mm / 25.4 * 300)))
 ss.setdefault("seeds", {})
 
 
 @st.cache_data(show_spinner=False, max_entries=24)
-def run(data: bytes, book, n_colors, level, mystery, seed, num_pt, line_px):
+def run(data: bytes, book, n_colors, level, mystery, seed, num_pt, line_px, keep_ink):
     img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
     bw, bh = picture_box_px(book, n_colors)
     if (img.width > img.height * 1.1) and bh > bw:   # paysage sur page portrait : pivoté pour remplir
         img = img.rotate(90, expand=True)
     res = process(img, bw, bh, n_colors=n_colors, level=level, mystery=mystery, seed=seed,
-                  num_pt=num_pt, line_px=line_px)
+                  num_pt=num_pt, line_px=line_px, keep_ink=keep_ink)
     res["pal_rows"] = pal_rows(n_colors)
     return res
 
@@ -144,7 +143,7 @@ Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colo
 """)
         seeds = [ss.seeds.get(f.name, 0) for f in uploaded_files]
         key = (tuple((f.name, f.size) for f in uploaded_files), book_size, grid_preset, style, n_colors,
-               line_mm, line_color, num_size, num_color, with_solution, language, book_title, tuple(seeds))
+               line_mm, line_color, keep_ink, num_pt, num_color, with_solution, language, book_title, tuple(seeds))
         label = "🚀 Generate" if n_imgs == 1 else f"🚀 Generate 1 PDF with all {n_imgs} images"
         clicked = st.button(label, type="primary", width="stretch")
         if clicked or ss.pop("autogen", False):
@@ -153,7 +152,7 @@ Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colo
             for i, uf in enumerate(uploaded_files):
                 progress.progress(int(i / n_imgs * 70), text=f"Processing {uf.name} ({i + 1}/{n_imgs})...")
                 results.append(run(uf.getvalue(), book_size, n_colors, grid_preset, style == "mystery",
-                                   seeds[i], NUM_PT, LINE_PX))
+                                   seeds[i], NUM_PT, LINE_PX, keep_ink))
             progress.progress(75, text="Generating PDF...")
             pdf, zp = build_outputs(results, [f.name for f in uploaded_files], book=book_size,
                                     line_color=line_color, num_color=num_color,

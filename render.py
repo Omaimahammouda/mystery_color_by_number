@@ -9,8 +9,9 @@ from engine import DPI, line_image, font_px, solution_image
 
 # Formats KDP (pouces) ; marge de 0,85 po de chaque côté -> 8,5x11 = zone de contenu 6,8 x 9,3 po
 BOOK_SIZES = {"8.5x11": (8.5, 11.0), "8x10": (8.0, 10.0), "8.5x8.5": (8.5, 8.5)}
-MARGIN_IN = 0.5        # marge KDP sûre (gouttière comprise jusqu'à 150 pages), image plus grande
-ROW_IN = 0.46          # hauteur d'une rangée de la palette
+MARGIN_IN = 1.5 / 2.54     # 1,5 cm à gauche, à droite et en haut
+BOTTOM_IN = 1.2 / 2.54     # 1,2 cm en bas (sous la palette) : reste bien au-dessus du minimum KDP (0,64 cm)
+ROW_IN = 0.42              # hauteur d'une rangée de la palette
 PER_ROW = 12
 
 
@@ -19,7 +20,7 @@ def pal_rows(k):
 
 
 def pal_in(rows):
-    return rows * ROW_IN + 0.12
+    return rows * ROW_IN + 0.08
 
 SOLUTION_WORD = {"FR": "Solution", "EN": "Solution", "DE": "Lösung", "ES": "Solución", "IT": "Soluzione"}
 
@@ -35,7 +36,7 @@ def page_px(book):
 
 def picture_box_px(book, k_max=24):
     w, h = BOOK_SIZES[book]
-    return _px(w - 2 * MARGIN_IN), _px(h - 2 * MARGIN_IN - pal_in(pal_rows(k_max)))
+    return _px(w - 2 * MARGIN_IN), _px(h - MARGIN_IN - BOTTOM_IN - pal_in(pal_rows(k_max)))
 
 
 def _font(size, bold=False):
@@ -79,24 +80,27 @@ def _layout(res, book):
     PW, PH = page_px(book)
     m = _px(MARGIN_IN)
     pal_h = _px(pal_in(res.get("pal_rows", pal_rows(len(res["palette"])))))
-    box_w, box_h = PW - 2 * m, PH - 2 * m - pal_h
+    bm = _px(BOTTOM_IN)
+    box_w, box_h = PW - 2 * m, PH - m - bm - pal_h
     x0 = m + (box_w - res["W"]) // 2
     y0 = m + (box_h - res["H"]) // 2
     return PW, PH, m, pal_h, x0, y0
 
 
-GRAYS = {"Light gray": 150, "Dark gray": 80, "Black": 0}
+def hex_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 
-def to_color_page(res, book="8.5x11", line_color="Dark gray", num_color="Dark gray"):
+def to_color_page(res, book="8.5x11", line_color="#3A3A3A", num_color="#333333"):
     PW, PH, m, pal_h, x0, y0 = _layout(res, book)
-    lg, ng = GRAYS[line_color], GRAYS[num_color]
+    lc, nc = hex_rgb(line_color), hex_rgb(num_color)
     page = Image.new("RGB", (PW, PH), "white")
-    page.paste(Image.fromarray(line_image(res, res["line_px"], lg), "L").convert("RGB"), (x0, y0))
+    page.paste(Image.fromarray(line_image(res, res["line_px"], lc), "RGB"), (x0, y0))
     d = ImageDraw.Draw(page)
     bw = max(2, res["line_px"])
     d.rectangle([x0 - bw // 2, y0 - bw // 2, x0 + res["W"] - 1 + bw // 2, y0 + res["H"] - 1 + bw // 2],
-                outline=(lg,) * 3, width=bw)
+                outline=lc, width=bw)
     cache = {}
     for i in range(len(res["xs"])):
         fs = max(1, int(font_px(res, i)))          # arrondi vers le bas : jamais plus grand que l'espace libre
@@ -105,8 +109,8 @@ def to_color_page(res, book="8.5x11", line_color="Dark gray", num_color="Dark gr
         txt = str(int(res["col"][i]) + 1)
         l, t, r, b = d.textbbox((0, 0), txt, font=cache[fs])
         cx, cy = x0 + float(res["xs"][i]), y0 + float(res["ys"][i])
-        d.text((cx - (l + r) / 2, cy - (t + b) / 2), txt, fill=(ng,) * 3, font=cache[fs])
-    _palette_strip(d, res["palette"], m, PH - m - pal_h, PW - 2 * m, pal_h)
+        d.text((cx - (l + r) / 2, cy - (t + b) / 2), txt, fill=nc, font=cache[fs])
+    _palette_strip(d, res["palette"], m, PH - _px(BOTTOM_IN) - pal_h, PW - 2 * m, pal_h)
     return page
 
 
@@ -118,15 +122,12 @@ def solution_page(res, book="8.5x11", lang="FR"):
     d.rectangle([x0, y0, x0 + res["W"] - 1, y0 + res["H"] - 1], outline=(40, 40, 40), width=4)
     # mot « Solution » traduit : dans la marge haute s'il y a la place, sinon sous la palette (reste ≥ 0,25 po du bord)
     f = _font(46, bold=True)
-    if y0 >= _px(0.75):
-        d.text((PW // 2, y0 // 2 + _px(0.1)), SOLUTION_WORD[lang], fill=(30, 30, 30), font=f, anchor="mm")
-    else:
-        d.text((PW // 2, PH - _px(0.34)), SOLUTION_WORD[lang], fill=(30, 30, 30), font=f, anchor="mm")
-    _palette_strip(d, res["palette"], m, PH - m - pal_h, PW - 2 * m, pal_h)
+    d.text((PW // 2, max(_px(0.36), y0 // 2 + _px(0.05))), SOLUTION_WORD[lang], fill=(30, 30, 30), font=f, anchor="mm")
+    _palette_strip(d, res["palette"], m, PH - _px(BOTTOM_IN) - pal_h, PW - 2 * m, pal_h)
     return page
 
 
-def build_outputs(results, names, book="8.5x11", line_color="Dark gray", num_color="Dark gray", lang="FR",
+def build_outputs(results, names, book="8.5x11", line_color="#3A3A3A", num_color="#333333", lang="FR",
                   with_solution=True, title=None, progress=None):
     """PDF KDP (une page entière par image + solution si demandé) et ZIP PNG 300 dpi."""
     w_in, h_in = BOOK_SIZES[book]

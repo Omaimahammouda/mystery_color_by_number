@@ -10,13 +10,14 @@ from skimage.color import rgb2lab, lab2rgb, deltaE_ciede2000
 # Niveaux de détail : couleurs, taille des fragments (px @300dpi), police mini (pt)
 # Niveau de détail : taille des fragments (px @300 dpi) et taille mini des chiffres (pt)
 LEVELS = {
-    "Simple":   dict(cell=130),
-    "Medium":   dict(cell=95),
-    "Detailed": dict(cell=72),
-    "Expert":   dict(cell=56),
+    "Simple":   dict(cell=150),
+    "Medium":   dict(cell=118),
+    "Detailed": dict(cell=96),
+    "Expert":   dict(cell=80),
 }
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
+INK = 0               # identifiant réservé aux traits noirs du dessin
 SHRINK_MIN = 0.75     # une couleur rare peut avoir un numéro jusqu'à 75 % de la taille choisie
 
 
@@ -164,6 +165,7 @@ def _merge(reg, col, small_mask, floor=0, lab=None):
     n = int(reg.max()) + 1
     area = np.bincount(reg.ravel(), minlength=n)
     col_area = np.bincount(col.astype(int), weights=area, minlength=int(col.max()) + 1)
+    col_area[col[INK]] = np.inf
     rare = col_area[col] < 0.03 * area.sum()
     biggest = np.zeros(n, bool)
     for c in np.unique(col):
@@ -180,14 +182,14 @@ def _merge(reg, col, small_mask, floor=0, lab=None):
         return x
 
     for r in np.argsort(area):
-        if not small_mask[r] or find(r) != r:
+        if r == INK or not small_mask[r] or find(r) != r:
             continue
         best, bscore = None, -1
-        if keep[r] and not any(find(nb) != r and col[find(nb)] == col[r] for nb in nbrs[r]):
+        if keep[r] and not any(find(nb) not in (r, INK) and col[find(nb)] == col[r] for nb in nbrs[r]):
             continue
         for nb, ln in nbrs[r].items():
             q = find(nb)
-            if q == r:
+            if q == r or q == INK:
                 continue
             if col[q] == col[r]:
                 score = 10 ** 9 + ln
@@ -210,9 +212,11 @@ def _merge(reg, col, small_mask, floor=0, lab=None):
 
 def _open(reg, col, rr):
     """Supprime les passages étroits et les fines lanières : une partie plus fine que les traits
-    paraîtrait fermée et sans numéro. Chaque pixel reprend la zone « solide » la plus proche."""
+    paraîtrait fermée et sans numéro. Chaque pixel reprend la zone « solide » la plus proche.
+    Les traits noirs du dessin (label 0) restent tels quels."""
     from scipy.ndimage import distance_transform_edt
-    b = _boundary(reg)
+    ink = reg == INK
+    b = _boundary(reg) | ink
     b[0, :] = b[-1, :] = True
     b[:, 0] = b[:, -1] = True
     dist = cv2.distanceTransform((~b).astype(np.uint8), cv2.DIST_L2, 5)
@@ -221,14 +225,19 @@ def _open(reg, col, rr):
         return reg, col
     _, (iy, ix) = distance_transform_edt(~core, return_indices=True)
     lab = reg[iy, ix]
-    # re-découpage en composantes connexes : une zone coupée en deux devient deux zones
+    lab[ink] = INK
+    return _relabel(lab, col)
+
+
+def _relabel(lab, col):
+    """Composantes connexes ; l'encre garde l'identifiant 0, les zones 1..n."""
     comb = lab.astype(np.int64)
-    new = sk_label(comb, background=-1, connectivity=1).astype(np.int32)
-    if new.min() == 1:
-        new -= 1
+    comb[lab == INK] = -1
+    new = sk_label(comb, background=-1, connectivity=1).astype(np.int32)   # encre -> 0
     n = int(new.max()) + 1
     ncol = np.zeros(n, np.int16)
     ncol[new.ravel()] = col[lab.ravel()]
+    ncol[INK] = col[INK]
     return new, ncol
 
 
@@ -242,21 +251,44 @@ def _boundary(reg):
 
 
 def _label_points(reg):
-    b = _boundary(reg)
+    """Pour chaque zone : le point le plus éloigné de tout trait, et ce rayon libre (tableaux indexés par zone)."""
+    b = _boundary(reg) | (reg == INK)
     b[0, :] = b[-1, :] = True
     b[:, 0] = b[:, -1] = True
     dist = cv2.distanceTransform((~b).astype(np.uint8), cv2.DIST_L2, 5)
+    n = int(reg.max()) + 1
     flat_r, flat_d = reg.ravel(), dist.ravel()
     order = np.lexsort((flat_d, flat_r))
     sr = flat_r[order]
     last = np.r_[np.nonzero(np.diff(sr))[0], len(sr) - 1]
     idx = order[last]
-    ys, xs = np.divmod(idx, reg.shape[1])
-    return xs, ys, flat_d[idx], b
+    ids = sr[last]
+    xs = np.zeros(n, int)
+    ys = np.zeros(n, int)
+    rad = np.full(n, np.inf)
+    yy, xx = np.divmod(idx, reg.shape[1])
+    xs[ids], ys[ids], rad[ids] = xx, yy, flat_d[idx]
+    rad[INK] = np.inf
+    return xs, ys, rad, b
+
+
+def _ink_mask(arr, W, H):
+    """Fins traits noirs du dessin (contour de la bouche, des yeux...) : imprimés comme des lignes."""
+    rgb = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA)
+    L = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[:, :, 0]
+    dark = (L < 70).astype(np.uint8)
+    ks = max(9, int(round(W / 180)))
+    thick = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks)))
+    thick = cv2.dilate(thick, np.ones((3, 3), np.uint8))
+    thin = (dark & (1 - thick)).astype(np.uint8)
+    n, lbl, stats, _ = cv2.connectedComponentsWithStats(thin, 8)
+    keep = np.zeros(n, bool)
+    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= 80
+    return keep[lbl]
 
 
 def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="Medium", mystery=True,
-            seed=0, num_pt=7.0, line_px=3):
+            seed=0, num_pt=6.5, line_px=4, keep_ink=True):
     p = dict(LEVELS[level], k=n_colors)
     img = img.convert("RGB")
     W, H = _fit(img, box_w_px, box_h_px)
@@ -265,56 +297,68 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
     k = len(palette)
     sigma = max(2.0, W / lbl_small.shape[1] * 2.2)
     col_map = _smooth_upscale(lbl_small, k, W, H, sigma)
+    ink = _ink_mask(arr, W, H) if keep_ink else np.zeros((H, W), bool)
 
     if mystery:
         cells = _cells(W, H, p["cell"], seed)
         comb = col_map.astype(np.int64) * (int(cells.max()) + 1) + cells
     else:
         comb = col_map.astype(np.int64)
-    reg = sk_label(comb, background=-1, connectivity=1).astype(np.int32)
-    if reg.min() == 1:
-        reg -= 1
+    comb[ink] = -1
+    reg = sk_label(comb, background=-1, connectivity=1).astype(np.int32)    # encre -> 0, zones 1..n
     n = int(reg.max()) + 1
     col = np.zeros(n, np.int16)
     col[reg.ravel()] = col_map.ravel()
+    col[INK] = k                                                               # pseudo-couleur « encre »
 
     fpx = num_pt * DPI / 72.0
-    r2 = need_radius(2, fpx, line_px)
-    min_area = np.pi * r2 ** 2 * 1.3
-    area = np.bincount(reg.ravel(), minlength=n)
     lab = rgb2lab(palette[None, :, :].astype(np.float64) / 255.0)[0]
+    lab = np.vstack([lab, [[0.0, 0.0, 0.0]]])
+    nd = 2 if k > 9 else 1
+    need = need_radius(nd, fpx, line_px)
+    min_area = np.pi * need_radius(2, fpx, line_px) ** 2 * 1.3
+    area = np.bincount(reg.ravel(), minlength=n)
     reg, col = _merge(reg, col, area < min_area, floor=min_area * 0.18, lab=lab)
-
-    def needs(c):
-        # numéros définitifs : les couleurs sont renumérotées à la fin, on prend le pire cas (2 chiffres si > 9 couleurs)
-        nd = 2 if k > 9 else 1
-        return need_radius(nd, fpx, line_px)
 
     rr = line_px / 2.0 + 2.5
     reg, col = _open(reg, col, rr)
-    for it in range(8):
+    for it in range(9):
         if it in (3, 6):
             reg, col = _open(reg, col, rr)
         xs, ys, rad, _b = _label_points(reg)
-        need = needs(col)
-        last = it >= 5
-        small = rad < (need if last else need)
+        small = rad < need
+        small[INK] = False
         if not small.any():
             break
-        # couleurs rares : on accepte un numéro réduit (75 %) tant qu'il tient ; sinon fusion obligatoire
-        floor = 0 if last else min_area * 0.18
-        if last:
+        if it >= 5:   # dernier recours : seules les couleurs rares gardent un numéro réduit (75 %)
             small = rad < need * SHRINK_MIN + (1 - SHRINK_MIN) * (line_px / 2.0 + 3.0)
+            small[INK] = False
             reg, col = _merge_force(reg, col, small, lab=lab)
         else:
-            reg, col = _merge(reg, col, small, floor=floor, lab=lab)
-    used = np.unique(col)
-    remap = np.full(int(col.max()) + 1, -1, np.int16)
+            reg, col = _merge(reg, col, small, floor=min_area * 0.18, lab=lab)
+    # dernières zones trop petites pour un numéro entier (enfermées par les traits du dessin) : remplies comme du trait
+    xs, ys, rad, _b = _label_points(reg)
+    tiny = rad < need * SHRINK_MIN + (1 - SHRINK_MIN) * (line_px / 2.0 + 3.0)
+    tiny[INK] = False
+    if tiny.any():
+        lab_map = np.where(tiny[reg], INK, reg)
+        reg, col = _relabel(lab_map, col)
+        xs, ys, rad, _b = _label_points(reg)
+        tiny = rad < need * SHRINK_MIN + (1 - SHRINK_MIN) * (line_px / 2.0 + 3.0)
+        tiny[INK] = False
+        if tiny.any():
+            reg, col = _relabel(np.where(tiny[reg], INK, reg), col)
+    area = np.bincount(reg.ravel(), minlength=int(reg.max()) + 1)
+    real = np.nonzero(area > 0)[0]
+    real = real[real != INK]
+    used = np.unique(col[real])
+    remap = np.full(k + 1, 255, np.int16)
     remap[used] = np.arange(len(used))
-    col = remap[col]
+    colr = remap[col]
     palette = palette[used]
     xs, ys, rad, bnd = _label_points(reg)
-    return dict(pix=col[reg].astype(np.uint8), col=col, palette=palette, xs=xs, ys=ys, rad=rad,
+    pix = colr[reg].astype(np.uint8)            # 255 = trait noir du dessin
+    return dict(pix=pix, col=colr[real], palette=palette, xs=xs[real], ys=ys[real], rad=rad[real],
                 boundary=bnd, W=W, H=H, font_px=fpx, line_px=line_px)
 
 
@@ -332,12 +376,12 @@ def _merge_force(reg, col, small_mask, lab=None):
         return x
 
     for r in np.argsort(area):
-        if not small_mask[r] or find(r) != r:
+        if r == INK or not small_mask[r] or find(r) != r:
             continue
         best, bscore = None, -1
         for nb, ln in nbrs[r].items():
             q = find(nb)
-            if q == r:
+            if q == r or q == INK:
                 continue
             if col[q] == col[r]:
                 score = 10 ** 9 + ln
@@ -359,15 +403,18 @@ def _merge_force(reg, col, small_mask, lab=None):
 
 
 def line_image(res, width_px=3, gray=70):
-    """Image des traits (fond blanc), anti-aliasée."""
+    """Image des traits (fond blanc), anti-aliasée. Couleur : niveau de gris ou (r, g, b)."""
     b = res["boundary"].astype(np.uint8)
     if width_px > 1:
         kk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width_px, width_px))
         b = cv2.dilate(b, kk)
+    b = np.maximum(b, (res["pix"] == 255).astype(np.uint8))
     f = cv2.GaussianBlur(b.astype(np.float32), (0, 0), 0.7)
     f = np.clip(f * 1.15, 0, 1)
-    out = (255 - f * (255 - gray)).astype(np.uint8)
-    return out
+    if isinstance(gray, (tuple, list)):
+        c = np.array(gray, np.float32)[None, None, :]
+        return (255 - f[:, :, None] * (255 - c)).astype(np.uint8)
+    return (255 - f * (255 - gray)).astype(np.uint8)
 
 
 def font_px(res, i):
@@ -380,7 +427,9 @@ def font_px(res, i):
 
 
 def solution_image(res):
-    pal = np.asarray(res["palette"], np.uint8)
+    pal = np.zeros((256, 3), np.uint8)
+    pal[:len(res["palette"])] = res["palette"]
+    pal[255] = (25, 22, 20)                      # traits noirs du dessin
     img = pal[res["pix"]]
     b = res["boundary"]
     img[b] = (img[b] * 0.75).astype(np.uint8)
