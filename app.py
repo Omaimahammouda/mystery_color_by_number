@@ -90,9 +90,9 @@ with st.sidebar:
                          help="ON = les fins traits noirs du dessin (bouche, yeux, contours) sont imprimés comme des lignes")
     st.divider()
     st.subheader("🔢 Numbers")
-    num_pt = st.slider("Number size (pt)", 5.0, 10.0, 6.5, 0.5,
+    num_pt = st.slider("Number size (pt)", 5.0, 12.0, 8.0, 0.5,
                        help="Chaque numéro tient entier dans sa zone : aucun trait ne le touche.")
-    num_color = st.color_picker("Number color", "#333333")
+    num_color = st.color_picker("Number color", "#1E1E1E")
     st.divider()
     st.subheader("Solution")
     with_solution = st.toggle("Add the solution page", value=True,
@@ -157,9 +157,12 @@ Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colo
                                                                          text="Generating PDF..."))
             thumbs = []
             for res, uf in zip(results, uploaded_files):
-                tc = preview(to_color_page(res, book_size, line_color, num_color), 900)
-                so = preview(solution_page(res, book_size, language), 900) if with_solution else None
-                thumbs.append((uf.name, tc, so, len(res["palette"]), len(res["xs"])))
+                full = to_color_page(res, book_size, line_color, num_color)
+                cx, cy = full.width // 2, int(full.height * 0.42)
+                zoom = full.crop((cx - 650, cy - 420, cx + 650, cy + 420))     # taille réelle (100 %)
+                tc = preview(full, 1600)
+                so = preview(solution_page(res, book_size, language), 1600) if with_solution else None
+                thumbs.append((uf.name, tc, so, len(res["palette"]), len(res["xs"]), zoom))
             progress.progress(100, text="Done!")
             ss.out = dict(key=key, pdf=pdf, zip=zp, thumbs=thumbs, n=n_imgs)
             del results
@@ -175,7 +178,7 @@ Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colo
                                type="primary", width="stretch")
             st.download_button("🖼️ Download PNG (zip)", data=out["zip"], file_name=f"{fname}_PNG.zip",
                                mime="application/zip", width="stretch")
-            for name, tc, so, nc, nz in out["thumbs"]:
+            for name, tc, so, nc, nz, zoom in out["thumbs"]:
                 st.divider()
                 h1, h2 = st.columns([3, 1])
                 h1.markdown(f"**{name}** · {nc} colors · {nz} zones")
@@ -192,6 +195,9 @@ Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colo
                     if so is not None:
                         st.subheader("🎨 Solution (Colored)")
                         st.image(so, width="stretch")
+                st.caption("🔍 Zoom 100 % (taille réelle à l'impression) — l'aperçu ci-dessus est réduit à l'écran, "
+                           "clique dessus pour l'agrandir")
+                st.image(zoom, width="stretch")
     else:
         st.info("👆 Upload one or more photos to get started")
         c1, c2, c3, c4 = st.columns(4)

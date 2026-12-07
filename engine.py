@@ -39,8 +39,8 @@ def _quantize(img_rgb, k, seed=0):
     Les petites couleurs vives (bouche rouge, yeux...) survivent ; les quasi-doublons sont fusionnés."""
     h, w = img_rgb.shape[:2]
     s = 720 / max(h, w)
-    small = cv2.resize(img_rgb, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
-    small = cv2.pyrMeanShiftFiltering(small, 6, 14)
+    small0 = cv2.resize(img_rgb, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+    small = cv2.pyrMeanShiftFiltering(small0, 6, 14)
     lab = rgb2lab(small).reshape(-1, 3).astype(np.float64)
     rng = np.random.default_rng(seed)
     samp = lab[rng.choice(len(lab), min(40000, len(lab)), replace=False)]
@@ -97,7 +97,19 @@ def _quantize(img_rgb, k, seed=0):
         u = m > best
         best[u] = m[u]
         clean[u] = c
+    # couleurs exactes de l'image : pour chaque couleur, la teinte réelle la plus fréquente (pas une moyenne ternie)
     rgb = np.clip(lab2rgb(centers[None, :, :])[0] * 255 + 0.5, 0, 255).astype(np.uint8)
+    src = small0.reshape(-1, 3)
+    flat = lab_lbl.ravel()
+    for c in range(kk):
+        px = src[flat == c]
+        if len(px) < 20:
+            continue
+        q = (px // 6).astype(np.int32)
+        key = q[:, 0] * 10000 + q[:, 1] * 100 + q[:, 2]
+        vals, cnt = np.unique(key, return_counts=True)
+        top = px[key == vals[np.argmax(cnt)]]
+        rgb[c] = np.median(top, axis=0).astype(np.uint8)
     return clean, rgb
 
 
@@ -174,8 +186,11 @@ def _merge(reg, col, small_mask, protect=None, lab=None):
             x = parent[x]
         return x
 
+    area0 = area.copy()
     for r in np.argsort(area):
         if r == INK or not small_mask[r] or find(r) != r:
+            continue
+        if area[r] != area0[r]:      # a déjà grossi (morceaux réunis) : réévaluée à la passe suivante
             continue
         best, bscore = None, -1
         if keep[r] and not any(find(nb) not in (r, INK) and col[find(nb)] == col[r] for nb in nbrs[r]):
@@ -282,7 +297,9 @@ def _ink_mask(arr, W, H):
         w, h, a = stats[1:, cv2.CC_STAT_WIDTH], stats[1:, cv2.CC_STAT_HEIGHT], stats[1:, cv2.CC_STAT_AREA]
         span = np.maximum(w, h)
         keep[1:] = (span >= max(40, W * 0.018)) & (a <= span * ks * 1.2)   # long et fin = un vrai trait
-    return keep[lbl]
+    m = keep[lbl]
+    # bords lissés : les zones voisines ont des contours propres, sans « poils »
+    return cv2.GaussianBlur(m.astype(np.float32), (0, 0), 1.3) > 0.5
 
 
 def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="Medium", mystery=True,
@@ -315,9 +332,18 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
     nd = 2 if k > 9 else 1
     need = need_radius(nd, fpx, line_px)
     need_min = need_radius(nd, fpx * SHRINK_MIN, line_px)
+    dark = np.zeros(k + 1, bool)
+    dark[:k] = lab[:k, 0] < 22          # couleurs quasi noires (L* < 22)
+    dark[k] = False
     min_area = np.pi * need_radius(2, fpx, line_px) ** 2 * 1.3
     area = np.bincount(reg.ravel(), minlength=n)
     _x, _y, rad0, _b = _label_points(reg)
+    # petits morceaux très foncés et isolés (pupille coupée par un reflet...) -> imprimés en noir
+    dt = np.zeros(len(col), bool)
+    if dt.any():
+        reg, col = _to_ink(reg, col, dt)
+        _x, _y, rad0, _b = _label_points(reg)
+    area = np.bincount(reg.ravel(), minlength=int(reg.max()) + 1)
     reg, col = _merge(reg, col, area < min_area, protect=rad0 >= need_min, lab=lab)
 
     rr = line_px / 2.0 + 2.5
@@ -331,6 +357,10 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
         if not small.any():
             break
         protect = rad >= need_min
+        dark_tiny = np.zeros(len(col), bool)
+        if dark_tiny.any():
+            reg, col = _to_ink(reg, col, dark_tiny)
+            continue
         if it >= 5:   # dernier recours : une zone où même le numéro réduit ne tient pas est fusionnée
             small = rad < need_min
             small[INK] = False
@@ -346,7 +376,7 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
     tot = np.bincount(orig.ravel(), weights=notink)
     kept = np.bincount(orig.ravel(), weights=same.ravel(), minlength=len(tot))
     small_shape = tot < 25 * min_area
-    lost = ((kept < 0.4 * tot) | (small_shape & (kept < 0.6 * tot))) & (tot > 0)
+    lost = ((kept < 0.4 * tot) | (small_shape & (kept < 0.8 * tot))) & (tot > 0)
     # petites formes proches de même couleur = un mot / un motif : si le groupe est surtout perdu, tout le groupe part
     gap = max(9, int(W * 0.012))
     kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap, gap))
@@ -358,7 +388,7 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
         g = np.where(m, grp, 0)
         gt = np.bincount(g.ravel(), weights=m.ravel())
         gk = np.bincount(g.ravel(), weights=(m & same).ravel(), minlength=len(gt))
-        bad_g = (gk < 0.6 * gt) & (gt > 0)
+        bad_g = (gk < 0.8 * gt) & (gt > 0)
         bad_g[0] = False
         if bad_g.any():
             lost[np.unique(orig[m & bad_g[g]])] = True
@@ -368,7 +398,20 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
     bad = (bad_px > 0.5 * np.maximum(area_r, 1))
     bad[INK] = False
     if bad.any():
-        reg, col = _merge_force(reg, col, bad, lab=lab)
+        bad_px = bad[reg]
+        nr = int(reg.max()) + 1
+        frac = np.bincount(reg.ravel(), weights=bad_px.ravel(), minlength=nr) / np.maximum(
+            np.bincount(reg.ravel(), minlength=nr), 1)
+        bad2 = frac > 0.5
+        bad2[INK] = False
+        if bad2.any():
+            # chaque pixel des formes retirées reprend la zone voisine la plus proche (remplissage direct)
+            from scipy.ndimage import distance_transform_edt
+            m = bad2[reg]
+            valid = ~m & (reg != INK)
+            _, (iy, ix) = distance_transform_edt(~valid, return_indices=True)
+            fill = reg[iy, ix]
+            reg, col = _relabel(np.where(m, fill, reg), col)
         reg, col = _open(reg, col, rr)
     # dernières zones trop petites pour un numéro entier (enfermées par les traits du dessin) : remplies comme du trait
     xs, ys, rad, _b = _label_points(reg)
@@ -396,6 +439,26 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
                 boundary=bnd, W=W, H=H, font_px=fpx, line_px=line_px)
 
 
+def _isolated(reg, col):
+    """Zones sans aucune voisine de même couleur (hors traits)."""
+    n = int(reg.max()) + 1
+    nbrs = _adjacency(reg, n)
+    iso = np.ones(n, bool)
+    for r in range(n):
+        for nb in nbrs[r]:
+            if nb != INK and col[nb] == col[r]:
+                iso[r] = False
+                break
+    return iso
+
+
+def _to_ink(reg, col, mask):
+    """Zones -> trait noir imprimé (détails très foncés trop petits pour un numéro : pupille, nez...)."""
+    if not mask.any():
+        return reg, col
+    return _relabel(np.where(mask[reg], INK, reg), col)
+
+
 def _merge_force(reg, col, small_mask, lab=None):
     """Fusion sans exception (dernier recours) : même couleur d'abord, sinon le plus long bord."""
     n = int(reg.max()) + 1
@@ -409,8 +472,11 @@ def _merge_force(reg, col, small_mask, lab=None):
             x = parent[x]
         return x
 
+    area0 = area.copy()
     for r in np.argsort(area):
         if r == INK or not small_mask[r] or find(r) != r:
+            continue
+        if area[r] != area0[r]:      # a déjà grossi (morceaux réunis) : réévaluée à la passe suivante
             continue
         best, bscore = None, -1
         for nb, ln in nbrs[r].items():
@@ -437,12 +503,23 @@ def _merge_force(reg, col, small_mask, lab=None):
 
 
 def line_image(res, width_px=3, gray=70):
-    """Image des traits (fond blanc), anti-aliasée. Couleur : niveau de gris ou (r, g, b)."""
-    b = res["boundary"].astype(np.uint8)
+    """Page à colorier : uniquement des traits fins (aucune surface noire). Les traits du dessin sont
+    réduits à leur ligne centrale puis tracés à l'épaisseur choisie."""
+    from skimage.morphology import skeletonize
+    b = res["boundary"].copy()
+    ink = res["pix"] == 255
+    if ink.any():
+        b &= ~ink                                   # contours fermés + ligne centrale des traits du dessin
+        sk = skeletonize(ink).astype(np.uint8)
+        k3 = np.ones((3, 3), np.float32)
+        for _ in range(10):                          # élagage des petites branches (« poils »)
+            nb = cv2.filter2D(sk, -1, k3, borderType=cv2.BORDER_CONSTANT) - sk
+            sk[(sk == 1) & (nb <= 1) & ~b] = 0
+        b |= sk.astype(bool)
+    b = b.astype(np.uint8)
     if width_px > 1:
         kk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width_px, width_px))
         b = cv2.dilate(b, kk)
-    b = np.maximum(b, (res["pix"] == 255).astype(np.uint8))
     f = cv2.GaussianBlur(b.astype(np.float32), (0, 0), 0.7)
     f = np.clip(f * 1.15, 0, 1)
     if isinstance(gray, (tuple, list)):
@@ -465,6 +542,6 @@ def solution_image(res):
     pal[:len(res["palette"])] = res["palette"]
     pal[255] = (25, 22, 20)                      # traits noirs du dessin
     img = pal[res["pix"]]
-    b = res["boundary"]
-    img[b] = (img[b] * 0.75).astype(np.uint8)
+    b = cv2.dilate(res["boundary"].astype(np.uint8), np.ones((2, 2), np.uint8)).astype(bool)
+    img[b] = (img[b].astype(np.float32) * 0.35 + 25).astype(np.uint8)    # découpage net et sombre
     return img
