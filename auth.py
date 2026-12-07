@@ -40,3 +40,27 @@ def login(email, password):
 def secrets_block(email, password, admin):
     salt, h = hash_password(password)
     return f'[users."{email.strip().lower()}"]\nsalt = "{salt}"\nhash = "{h}"\nadmin = {"true" if admin else "false"}\n'
+
+
+def make_token(email):
+    """Jeton signé gardé dans l'URL : reste connecté après actualisation (F5)."""
+    import base64
+    u = users().get(email)
+    if not u:
+        return ""
+    sig = hmac.new(u["hash"].encode(), email.encode(), hashlib.sha256).hexdigest()[:32]
+    return base64.urlsafe_b64encode(f"{email}|{sig}".encode()).decode().rstrip("=")
+
+
+def verify_token(token):
+    import base64
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+        email, sig = raw.rsplit("|", 1)
+    except Exception:
+        return None
+    u = users().get(email)
+    if not u:
+        return None
+    good = hmac.new(u["hash"].encode(), email.encode(), hashlib.sha256).hexdigest()[:32]
+    return dict(email=email, admin=u["admin"]) if hmac.compare_digest(sig, good) else None

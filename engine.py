@@ -5,15 +5,18 @@ from PIL import Image
 from sklearn.cluster import KMeans
 from scipy.spatial import cKDTree
 from skimage.measure import label as sk_label
+from skimage.color import rgb2lab, lab2rgb, deltaE_ciede2000
 
 # Niveaux de détail : couleurs, taille des fragments (px @300dpi), police mini (pt)
+# Niveau de détail : taille des fragments (px @300 dpi) et taille mini des chiffres (pt)
 LEVELS = {
-    "simple":   dict(k=8,  cell=130, min_pt=9.0),
-    "moyen":    dict(k=12, cell=95,  min_pt=7.5),
-    "detaille": dict(k=16, cell=72,  min_pt=6.5),
-    "expert":   dict(k=22, cell=56,  min_pt=5.5),
+    "Simple":   dict(cell=130, min_pt=9.0),
+    "Medium":   dict(cell=95,  min_pt=7.5),
+    "Detailed": dict(cell=72,  min_pt=6.5),
+    "Expert":   dict(cell=56,  min_pt=5.5),
 }
 DPI = 300
+MIN_DE = 10.0   # écart minimum (CIEDE2000) entre deux couleurs de la palette : aucun doublon
 
 
 def _fit(img, box_w, box_h):
@@ -23,35 +26,70 @@ def _fit(img, box_w, box_h):
 
 
 def _quantize(img_rgb, k, seed=0):
-    """Lissage peinture + k-means en LAB sur une version basse résolution."""
+    """Palette fidèle : beaucoup de couleurs d'abord, puis fusion des plus proches.
+    Les petites couleurs vives (bouche rouge, yeux...) survivent ; les quasi-doublons sont fusionnés."""
     h, w = img_rgb.shape[:2]
     s = 720 / max(h, w)
     small = cv2.resize(img_rgb, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
-    small = cv2.pyrMeanShiftFiltering(small, 7, 20)
-    lab = cv2.cvtColor(small, cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32)
+    small = cv2.pyrMeanShiftFiltering(small, 6, 14)
+    lab = rgb2lab(small).reshape(-1, 3).astype(np.float64)
     rng = np.random.default_rng(seed)
-    samp = lab[rng.choice(len(lab), min(25000, len(lab)), replace=False)]
-    k = min(k, len(np.unique(samp, axis=0)))
-    km = KMeans(n_clusters=k, n_init=4, random_state=seed).fit(samp)
-    centers = km.cluster_centers_
+    samp = lab[rng.choice(len(lab), min(40000, len(lab)), replace=False)]
+    k0 = min(48, len(np.unique(np.round(samp), axis=0)))
+    km = KMeans(n_clusters=k0, n_init=2, random_state=seed).fit(samp)
+    C = km.cluster_centers_.copy()
+    d = ((lab[:, None, :] - C[None, :, :]) ** 2).sum(-1)
+    lbl = d.argmin(1)
+    n = np.bincount(lbl, minlength=len(C)).astype(float)
+    tot = n.sum()
+    centers = [C[i] for i in range(len(C)) if n[i] > 0]
+    counts = [n[i] for i in range(len(C)) if n[i] > 0]
+    # couleurs minuscules (bruit < 0,05 %) : absorbées tout de suite
+    i = 0
+    while i < len(centers):
+        if counts[i] / tot < 0.0005 and len(centers) > 1:
+            dd = [np.inf if j == i else np.linalg.norm(centers[i] - centers[j]) for j in range(len(centers))]
+            j = int(np.argmin(dd))
+            centers[j] = (centers[j] * counts[j] + centers[i] * counts[i]) / (counts[j] + counts[i])
+            counts[j] += counts[i]
+            del centers[i], counts[i]
+        else:
+            i += 1
+
+    def de(a, b):
+        return float(deltaE_ciede2000(a[None, :], b[None, :])[0])
+
+    while len(centers) > 1:
+        m = len(centers)
+        pairs = [(a, b, de(centers[a], centers[b])) for a in range(m) for b in range(a + 1, m)]
+        bi, bj, min_de = min(pairs, key=lambda p: p[2])
+        if min_de >= MIN_DE:
+            if m <= k:
+                break
+            # trop de couleurs : on fusionne d'abord les grandes zones proches, jamais les petites couleurs vives
+            bi, bj, _ = min(pairs, key=lambda p: p[2] * (min(counts[p[0]], counts[p[1]]) / tot) ** 0.05)
+        ca, cb = counts[bi], counts[bj]
+        centers[bi] = (centers[bi] * ca + centers[bj] * cb) / (ca + cb)
+        counts[bi] = ca + cb
+        del centers[bj], counts[bj]
+    centers = np.array(centers)
     d = ((lab[:, None, :] - centers[None, :, :]) ** 2).sum(-1)
     lab_lbl = d.argmin(1).reshape(small.shape[:2])
-    # Tri clair -> foncé (1 = le plus clair, comme les concurrents)
-    order = np.argsort(-centers[:, 0])
-    remap = np.empty(k, int)
-    remap[order] = np.arange(k)
+    kk = len(centers)
+    order = np.argsort(-centers[:, 0])            # 1 = la plus claire
+    remap = np.empty(kk, int)
+    remap[order] = np.arange(kk)
     lab_lbl = remap[lab_lbl]
+    centers = centers[order]
     best = np.full(lab_lbl.shape, -1.0, np.float32)
     clean = np.zeros_like(lab_lbl)
-    for c in range(k):
-        m = cv2.GaussianBlur((lab_lbl == c).astype(np.float32), (0, 0), 1.3)
+    for c in range(kk):
+        m = cv2.GaussianBlur((lab_lbl == c).astype(np.float32), (0, 0), 1.0)
         u = m > best
         best[u] = m[u]
         clean[u] = c
-    lab_lbl = clean
-    centers = centers[order]
-    rgb = cv2.cvtColor(centers.reshape(1, -1, 3).astype(np.uint8), cv2.COLOR_LAB2RGB).reshape(-1, 3)
-    return lab_lbl, rgb
+    rgb = np.clip(lab2rgb(centers[None, :, :])[0] * 255 + 0.5, 0, 255).astype(np.uint8)
+    return clean, rgb
 
 
 def _smooth_upscale(lbl, k, W, H, sigma):
@@ -112,10 +150,18 @@ def _adjacency(reg, n):
     return nbrs
 
 
-def _merge(reg, col, small_mask):
-    """Fusionne les petites régions : d'abord avec un voisin de même couleur, sinon le plus long bord."""
+def _merge(reg, col, small_mask, floor=0):
+    """Fusionne les petites régions : d'abord avec un voisin de même couleur, sinon le plus long bord.
+    Une couleur rare (bouche, yeux...) garde toujours sa plus grande zone : elle ne disparaît jamais."""
     n = int(reg.max()) + 1
     area = np.bincount(reg.ravel(), minlength=n)
+    col_area = np.bincount(col.astype(int), weights=area, minlength=int(col.max()) + 1)
+    rare = col_area[col] < 0.03 * area.sum()
+    biggest = np.zeros(n, bool)
+    for c in np.unique(col):
+        idx = np.nonzero(col == c)[0]
+        biggest[idx[np.argmax(area[idx])]] = True
+    keep = rare & (biggest | (area >= floor))
     nbrs = _adjacency(reg, n)
     parent = np.arange(n)
 
@@ -129,6 +175,8 @@ def _merge(reg, col, small_mask):
         if not small_mask[r] or find(r) != r:
             continue
         best, bscore = None, -1
+        if keep[r] and not any(find(nb) != r and col[find(nb)] == col[r] for nb in nbrs[r]):
+            continue
         for nb, ln in nbrs[r].items():
             q = find(nb)
             if q == r:
@@ -170,8 +218,8 @@ def _label_points(reg):
     return xs, ys, flat_d[idx], b
 
 
-def process(img: Image.Image, box_w_px: int, box_h_px: int, level="moyen", mystery=True, seed=0):
-    p = LEVELS[level]
+def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="Medium", mystery=True, seed=0):
+    p = dict(LEVELS[level], k=n_colors)
     img = img.convert("RGB")
     W, H = _fit(img, box_w_px, box_h_px)
     arr = np.array(img)
@@ -196,13 +244,13 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, level="moyen", myste
     r_min = min_px / 1.5
     min_area = np.pi * r_min ** 2 * 1.6
     area = np.bincount(reg.ravel(), minlength=n)
-    reg, col = _merge(reg, col, area < min_area)
+    reg, col = _merge(reg, col, area < min_area, floor=min_area * 0.18)
     for _ in range(3):
         xs, ys, rad, _b = _label_points(reg)
         small = rad < r_min
         if not small.any():
             break
-        reg, col = _merge(reg, col, small)
+        reg, col = _merge(reg, col, small, floor=min_area * 0.18)
     # Palette garantie : uniquement les couleurs réellement présentes, renumérotées
     used = np.unique(col)
     remap = np.full(int(col.max()) + 1, -1, np.int16)
@@ -230,7 +278,7 @@ def font_px(res, i):
     r = res["rad"][i]
     nd = len(str(int(res["col"][i]) + 1))
     s = r * (1.5 if nd == 1 else 1.15)
-    return float(min(max(s, res["min_px"] * 0.9), res["min_px"] * 1.25))
+    return float(min(max(s, res["min_px"] * 0.75), res["min_px"] * 1.25))
 
 
 def solution_image(res):
