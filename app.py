@@ -4,11 +4,24 @@ Lance avec : streamlit run app.py
 """
 import io
 import gc
+import hashlib
+import importlib
+import os
 import streamlit as st
 from PIL import Image, ImageOps
+import engine
+import render
+import auth
+
+# Toujours la dernière version du moteur après une mise à jour (pas d'ancien code gardé en mémoire)
+importlib.reload(engine)
+importlib.reload(render)
 from engine import process
 from render import BOOK_SIZES, picture_box_px, pal_rows, build_outputs, to_color_page, solution_page, preview
-import auth
+
+_here = os.path.dirname(os.path.abspath(__file__))
+ENGINE_VERSION = hashlib.md5(b"".join(open(os.path.join(_here, f), "rb").read()
+                                      for f in ("engine.py", "render.py"))).hexdigest()
 
 language = "EN"
 
@@ -106,7 +119,7 @@ ss.setdefault("seeds", {})
 
 
 @st.cache_data(show_spinner=False, max_entries=24)
-def run(data: bytes, book, n_colors, level, mystery, seed, num_pt, line_px, keep_ink):
+def run(data: bytes, book, n_colors, level, mystery, seed, num_pt, line_px, keep_ink, version):
     img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
     bw, bh = picture_box_px(book, n_colors)
     if (img.width > img.height * 1.1) and bh > bw:   # paysage sur page portrait : pivoté pour remplir
@@ -148,7 +161,7 @@ Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colo
             for i, uf in enumerate(uploaded_files):
                 progress.progress(int(i / n_imgs * 70), text=f"Processing {uf.name} ({i + 1}/{n_imgs})...")
                 results.append(run(uf.getvalue(), book_size, n_colors, grid_preset, style == "mystery",
-                                   seeds[i], NUM_PT, LINE_PX, keep_ink))
+                                   seeds[i], NUM_PT, LINE_PX, keep_ink, ENGINE_VERSION))
             progress.progress(75, text="Generating PDF...")
             pdf, zp = build_outputs(results, [f.name for f in uploaded_files], book=book_size,
                                     line_color=line_color, num_color=num_color,
