@@ -91,9 +91,13 @@ with st.sidebar:
                                             "classic": "🖌️ Classic (zones)"}[x])
     st.divider()
     st.subheader("Number of Colors")
-    n_colors = st.selectbox("n_colors", [12, 16, 24, 32], index=2, label_visibility="collapsed",
+    color_mode = st.radio("color_mode", ["auto", "exact"], index=0, label_visibility="collapsed",
+                          format_func=lambda x: {"auto": "🔍 Auto : détecter et fusionner les couleurs proches",
+                                                 "exact": "🎯 Exact : le nombre choisi"}[x])
+    n_colors = st.selectbox("n_colors", [8, 10, 12, 16, 20, 24, 32], index=5, label_visibility="collapsed",
                             format_func=lambda x: f"{x} Colors")
-    st.caption("Maximum. Les couleurs trop proches sont fusionnées : jamais deux couleurs identiques dans la palette.")
+    st.caption("Auto = au maximum ce nombre, sans jamais deux couleurs presque identiques. "
+               "Exact = exactement ce nombre (si l'image a assez de couleurs différentes).")
     st.divider()
     st.subheader("✏️ Lines")
     line_mm = st.slider("Line width (mm)", 0.15, 0.50, 0.30, 0.05,
@@ -103,9 +107,9 @@ with st.sidebar:
                          help="ON = les fins traits noirs du dessin (bouche, yeux, contours) sont imprimés comme des lignes")
     st.divider()
     st.subheader("🔢 Numbers")
-    num_pt = st.slider("Number size (pt)", 5.0, 12.0, 8.0, 0.5,
+    num_pt = st.slider("Number size (pt)", 5.0, 12.0, 9.0, 0.5,
                        help="Chaque numéro tient entier dans sa zone : aucun trait ne le touche.")
-    num_color = st.color_picker("Number color", "#1E1E1E")
+    num_color = st.color_picker("Number color", "#000000")
     st.divider()
     st.subheader("Solution")
     with_solution = st.toggle("Add the solution page", value=True,
@@ -119,13 +123,13 @@ ss.setdefault("seeds", {})
 
 
 @st.cache_data(show_spinner=False, max_entries=24)
-def run(data: bytes, book, n_colors, level, mystery, seed, num_pt, line_px, keep_ink, version):
+def run(data: bytes, book, n_colors, level, mystery, seed, num_pt, line_px, keep_ink, exact, version):
     img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
     bw, bh = picture_box_px(book, n_colors)
     if (img.width > img.height * 1.1) and bh > bw:   # paysage sur page portrait : pivoté pour remplir
         img = img.rotate(90, expand=True)
     res = process(img, bw, bh, n_colors=n_colors, level=level, mystery=mystery, seed=seed,
-                  num_pt=num_pt, line_px=line_px, keep_ink=keep_ink)
+                  num_pt=num_pt, line_px=line_px, keep_ink=keep_ink, exact=exact)
     res["pal_rows"] = pal_rows(n_colors)
     return res
 
@@ -148,11 +152,11 @@ with tabs[0]:
             st.caption(f"... and {n_imgs - 5} more")
         st.markdown(f"""
 **Settings applied to all images:**
-Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colors}` · Solution `{"on" if with_solution else "off"}`
+Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colors} ({color_mode})` · Solution `{"on" if with_solution else "off"}`
 """)
         seeds = [ss.seeds.get(f.name, 0) for f in uploaded_files]
         key = (tuple((f.name, f.size) for f in uploaded_files), book_size, grid_preset, style, n_colors,
-               line_mm, line_color, keep_ink, num_pt, num_color, with_solution, book_title, tuple(seeds))
+               line_mm, line_color, keep_ink, num_pt, num_color, color_mode, with_solution, book_title, tuple(seeds))
         label = "🚀 Generate" if n_imgs == 1 else f"🚀 Generate 1 PDF with all {n_imgs} images"
         clicked = st.button(label, type="primary", width="stretch")
         if clicked or ss.pop("autogen", False):
@@ -161,7 +165,7 @@ Book `{book_size}` · Grid `{grid_preset}` · Style `{style}` · Colors `{n_colo
             for i, uf in enumerate(uploaded_files):
                 progress.progress(int(i / n_imgs * 70), text=f"Processing {uf.name} ({i + 1}/{n_imgs})...")
                 results.append(run(uf.getvalue(), book_size, n_colors, grid_preset, style == "mystery",
-                                   seeds[i], NUM_PT, LINE_PX, keep_ink, ENGINE_VERSION))
+                                   seeds[i], NUM_PT, LINE_PX, keep_ink, color_mode == "exact", ENGINE_VERSION))
             progress.progress(75, text="Generating PDF...")
             pdf, zp = build_outputs(results, [f.name for f in uploaded_files], book=book_size,
                                     line_color=line_color, num_color=num_color,

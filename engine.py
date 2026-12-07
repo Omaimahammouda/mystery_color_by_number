@@ -25,7 +25,7 @@ def need_radius(n_digits, font_px, line_px):
     """Rayon libre nécessaire pour qu'un numéro tienne entier, sans toucher aucun trait."""
     return HALF_DIAG[n_digits] * font_px + line_px / 2.0 + 5.0
 DPI = 300
-MIN_DE = 10.0   # écart minimum (CIEDE2000) entre deux couleurs de la palette : aucun doublon
+MIN_DE = 7.0   # écart minimum (CIEDE2000) entre deux couleurs de la palette : aucun doublon
 
 
 def _fit(img, box_w, box_h):
@@ -34,7 +34,8 @@ def _fit(img, box_w, box_h):
     return max(1, int(w * s)), max(1, int(h * s))
 
 
-def _quantize(img_rgb, k, seed=0):
+def _quantize(img_rgb, k, seed=0, min_de=None):
+    min_de = MIN_DE if min_de is None else min_de
     """Palette fidèle : beaucoup de couleurs d'abord, puis fusion des plus proches.
     Les petites couleurs vives (bouche rouge, yeux...) survivent ; les quasi-doublons sont fusionnés."""
     h, w = img_rgb.shape[:2]
@@ -44,7 +45,7 @@ def _quantize(img_rgb, k, seed=0):
     lab = rgb2lab(small).reshape(-1, 3).astype(np.float64)
     rng = np.random.default_rng(seed)
     samp = lab[rng.choice(len(lab), min(40000, len(lab)), replace=False)]
-    k0 = min(48, len(np.unique(np.round(samp), axis=0)))
+    k0 = min(max(48, k + 16), len(np.unique(np.round(samp), axis=0)))
     km = KMeans(n_clusters=k0, n_init=2, random_state=seed).fit(samp)
     C = km.cluster_centers_.copy()
     d = ((lab[:, None, :] - C[None, :, :]) ** 2).sum(-1)
@@ -71,8 +72,8 @@ def _quantize(img_rgb, k, seed=0):
     while len(centers) > 1:
         m = len(centers)
         pairs = [(a, b, de(centers[a], centers[b])) for a in range(m) for b in range(a + 1, m)]
-        bi, bj, min_de = min(pairs, key=lambda p: p[2])
-        if min_de >= MIN_DE:
+        bi, bj, min_de_pair = min(pairs, key=lambda p: p[2])
+        if min_de_pair >= min_de:
             if m <= k:
                 break
             # trop de couleurs : on fusionne d'abord les grandes zones proches, jamais les petites couleurs vives
@@ -303,12 +304,32 @@ def _ink_mask(arr, W, H):
 
 
 def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="Medium", mystery=True,
-            seed=0, num_pt=6.5, line_px=4, keep_ink=True):
+            seed=0, num_pt=6.5, line_px=4, keep_ink=True, exact=False):
+    """exact=False : couleurs détectées, les teintes presque identiques sont fusionnées (jamais de doublon).
+    exact=True : on vise exactement n_colors couleurs sur la page."""
+    if not exact:
+        return _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_pt, line_px, keep_ink, MIN_DE)
+    k_try, best = n_colors, None
+    for _ in range(4):
+        r = _process_once(img, box_w_px, box_h_px, k_try, level, mystery, seed, num_pt, line_px, keep_ink, 2.0)
+        f = len(r["palette"])
+        if best is None or abs(f - n_colors) < abs(len(best["palette"]) - n_colors) or (
+                f <= n_colors and len(best["palette"]) > n_colors):
+            best = r
+        if f == n_colors:
+            break
+        k_try = max(2, k_try + (n_colors - f))
+        if k_try > 64:
+            break
+    return best
+
+
+def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_pt, line_px, keep_ink, min_de):
     p = dict(LEVELS[level], k=n_colors)
     img = img.convert("RGB")
     W, H = _fit(img, box_w_px, box_h_px)
     arr = np.array(img)
-    lbl_small, palette = _quantize(arr, p["k"], seed)
+    lbl_small, palette = _quantize(arr, p["k"], seed, min_de)
     k = len(palette)
     sigma = max(2.0, W / lbl_small.shape[1] * 2.2)
     col_map = _smooth_upscale(lbl_small, k, W, H, sigma)
@@ -542,6 +563,6 @@ def solution_image(res):
     pal[:len(res["palette"])] = res["palette"]
     pal[255] = (25, 22, 20)                      # traits noirs du dessin
     img = pal[res["pix"]]
-    b = cv2.dilate(res["boundary"].astype(np.uint8), np.ones((2, 2), np.uint8)).astype(bool)
-    img[b] = (img[b].astype(np.float32) * 0.35 + 25).astype(np.uint8)    # découpage net et sombre
+    b = res["boundary"]
+    img[b] = (img[b].astype(np.float32) * 0.62).astype(np.uint8)          # découpage visible mais discret
     return img
