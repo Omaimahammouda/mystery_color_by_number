@@ -18,6 +18,7 @@ LEVELS = {
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
 INK = 0               # identifiant réservé aux traits noirs du dessin
+DETAIL_MIN_PT = 4.5  # taille mini d'un numéro dans une zone de détail
 SHRINK_MIN = 0.70     # une zone fine (lettre, œil...) peut avoir un numéro réduit jusqu'à 70 % plutôt que disparaître
 
 
@@ -287,7 +288,7 @@ def _ink_mask(arr, W, H):
     rgb = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA)
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.int16)
     L, A, B = lab[:, :, 0], lab[:, :, 1] - 128, lab[:, :, 2] - 128
-    dark = ((L < 62) & (np.hypot(A, B) < 22)).astype(np.uint8)
+    dark = (((L < 62) & (np.hypot(A, B) < 22)) | (L < 40)).astype(np.uint8)   # noir, ou très foncé (mât, cadres)
     ks = max(9, int(round(W / 180)))
     thick = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks)))
     thick = cv2.dilate(thick, np.ones((3, 3), np.uint8))
@@ -352,7 +353,8 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     lab = np.vstack([lab, [[0.0, 0.0, 0.0]]])
     nd = 2 if k > 9 else 1
     need = need_radius(nd, fpx, line_px)
-    need_min = need_radius(nd, fpx * SHRINK_MIN, line_px)
+    # détails fins (lettres, fenêtres, yeux) : numéro réduit jusqu'à 4,5 pt plutôt que de perdre le détail
+    need_min = min(need, need_radius(nd, DETAIL_MIN_PT * DPI / 72.0, line_px))
     dark = np.zeros(k + 1, bool)
     dark[:k] = lab[:k, 0] < 22          # couleurs quasi noires (L* < 22)
     dark[k] = False
@@ -555,7 +557,7 @@ def font_px(res, i):
     nd = len(str(int(res["col"][i]) + 1))
     clear = res["rad"][i] - res["line_px"] / 2.0 - 5.0
     fit = clear / HALF_DIAG[nd]
-    return float(max(min(f, fit), 1.0))
+    return float(max(min(f, fit), 1.0))   # jamais plus grand que l'espace libre (>= 4,5 pt garanti par le moteur)
 
 
 def solution_image(res):
