@@ -18,7 +18,7 @@ LEVELS = {
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
 INK = 0               # identifiant réservé aux traits noirs du dessin
-DETAIL_MIN_PT = 4.5  # taille mini d'un numéro dans une zone de détail
+DETAIL_MIN_PT = 4.0  # taille mini d'un numéro dans une zone de détail
 SHRINK_MIN = 0.70     # une zone fine (lettre, œil...) peut avoir un numéro réduit jusqu'à 70 % plutôt que disparaître
 
 
@@ -338,7 +338,12 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
 
     if mystery:
         cells = _cells(W, H, p["cell"], seed)
-        comb = col_map.astype(np.int64) * (int(cells.max()) + 1) + cells
+        # les petites formes (fenêtres, petits motifs, yeux) restent entières : pas de fragments mystère dessus
+        comp = sk_label(col_map.astype(np.int32) + 1, background=0, connectivity=1)
+        carea = np.bincount(comp.ravel())
+        small_comp = carea[comp] < (p["cell"] ** 2) * 1.2
+        cells = np.where(small_comp, -1, cells)
+        comb = col_map.astype(np.int64) * (int(cells.max()) + 2) + (cells + 1)
     else:
         comb = col_map.astype(np.int64)
     comb[ink] = -1
