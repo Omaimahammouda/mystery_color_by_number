@@ -11,12 +11,12 @@ from engine import DPI, line_image, font_px, solution_image
 BOOK_SIZES = {"8.5x11": (8.5, 11.0), "8x10": (8.0, 10.0), "8.5x8.5": (8.5, 8.5)}
 MARGIN_IN = 1.5 / 2.54     # 1,5 cm à gauche, à droite et en haut
 BOTTOM_IN = 1.2 / 2.54     # 1,2 cm en bas (sous la palette) : reste bien au-dessus du minimum KDP (0,64 cm)
-ROW_IN = 0.42              # hauteur d'une rangée de la palette
+ROW_IN = 0.52              # hauteur de la ligne du guide des couleurs
 PER_ROW = 12
 
 
 def pal_rows(k):
-    return int(np.ceil(k / PER_ROW))
+    return 1                     # guide des couleurs sur une seule ligne
 
 
 def pal_in(rows):
@@ -51,29 +51,24 @@ def _font(size, bold=False):
 
 
 def _palette_strip(d, palette, x0, y0, w, h):
-    """Palette centrée : grandes cases arrondies, numéro en gras au centre (blanc sur foncé, noir sur clair)."""
+    """Guide des couleurs comme les livres concurrents : une seule ligne centrée de grandes cases carrées,
+    numéro au centre de chaque case (blanc sur foncé, gris foncé sur clair), espacement régulier."""
     k = len(palette)
-    rows = pal_rows(k)
-    sw = _px(0.34)
-    gap = _px(0.17)
-    row_h = _px(ROW_IN)
-    f = _font(int(sw * 0.46), bold=True)
-    top = y0 + (h - rows * row_h) // 2
-    per = int(np.ceil(k / rows))            # rangées équilibrées (ex. 14 couleurs = 7 + 7)
-    for r in range(rows):
-        items = list(range(r * per, min(k, (r + 1) * per)))
-        total = len(items) * sw + (len(items) - 1) * gap
-        x = x0 + (w - total) // 2
-        y = top + r * row_h + (row_h - sw) // 2
-        for i in items:
-            c = tuple(int(v) for v in palette[i])
-            d.rounded_rectangle([x, y, x + sw, y + sw], int(sw * 0.22), fill=c, outline=(110, 110, 110), width=3)
-            lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
-            tc = (255, 255, 255) if lum < 140 else (20, 20, 20)
-            txt = str(i + 1)
-            l, t, rr, b = d.textbbox((0, 0), txt, font=f)
-            d.text((x + sw / 2 - (l + rr) / 2, y + sw / 2 - (t + b) / 2), txt, fill=tc, font=f)
-            x += sw + gap
+    sw = int(min(_px(0.36), h * 0.8, w / (k * 1.28)))        # case la plus grande possible sur une ligne
+    gap = int(sw * 0.28)
+    total = k * sw + (k - 1) * gap
+    x = x0 + (w - total) // 2
+    y = y0 + (h - sw) // 2
+    f = _font(int(sw * 0.42))
+    for i in range(k):
+        c = tuple(int(v) for v in palette[i])
+        d.rectangle([x, y, x + sw, y + sw], fill=c, outline=(150, 150, 150), width=2)
+        lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+        tc = (255, 255, 255) if lum < 150 else (60, 60, 60)
+        txt = str(i + 1)
+        l, t, rr, b = d.textbbox((0, 0), txt, font=f)
+        d.text((x + sw / 2 - (l + rr) / 2, y + sw / 2 - (t + b) / 2), txt, fill=tc, font=f)
+        x += sw + gap
 
 
 def _layout(res, book):

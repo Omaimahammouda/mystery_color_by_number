@@ -10,10 +10,10 @@ from skimage.color import rgb2lab, lab2rgb, deltaE_ciede2000
 # Niveaux de détail : couleurs, taille des fragments (px @300dpi), police mini (pt)
 # Niveau de détail : taille des fragments (px @300 dpi) et taille mini des chiffres (pt)
 LEVELS = {
-    "Simple":   dict(cell=104),
-    "Medium":   dict(cell=84),
-    "Detailed": dict(cell=70),
-    "Expert":   dict(cell=58),
+    "Simple":   dict(cell=92),     # ~ 700 zones
+    "Medium":   dict(cell=74),     # ~ 1 100 zones
+    "Detailed": dict(cell=60),     # ~ 1 700 zones
+    "Expert":   dict(cell=50),     # ~ 2 400 zones (densité des livres concurrents)
 }
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
@@ -24,7 +24,7 @@ SHRINK_MIN = 0.70     # une zone fine (lettre, œil...) peut avoir un numéro r�
 
 def need_radius(n_digits, font_px, line_px):
     """Rayon libre nécessaire pour qu'un numéro tienne entier, sans toucher aucun trait."""
-    return HALF_DIAG[n_digits] * font_px + line_px / 2.0 + 5.0
+    return HALF_DIAG[n_digits] * font_px + line_px / 2.0 + 4.0
 DPI = 300
 MIN_DE = 7.0   # écart minimum (CIEDE2000) entre deux couleurs de la palette : aucun doublon
 
@@ -131,7 +131,7 @@ def _smooth_upscale(lbl, k, W, H, sigma):
     return out
 
 
-def _cells(W, H, cell, seed=0, rgb=None, elong=2.1):
+def _cells(W, H, cell, seed=0, rgb=None, elong=1.45):
     """Découpage « coups de pinceau » comme les livres concurrents : zones allongées dans le sens du dessin
     (poils, contours), bords courbes, formes organiques. Zones plates : formes arrondies irrégulières."""
     s = 0.5
@@ -385,14 +385,15 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     fpx = num_pt * DPI / 72.0
     lab = rgb2lab(palette[None, :, :].astype(np.float64) / 255.0)[0]
     lab = np.vstack([lab, [[0.0, 0.0, 0.0]]])
-    nd = 2 if k > 9 else 1
-    need = need_radius(nd, fpx, line_px)
-    # détails fins (lettres, fenêtres, yeux) : numéro réduit jusqu'à 4,5 pt plutôt que de perdre le détail
-    need_min = min(need, need_radius(nd, DETAIL_MIN_PT * DPI / 72.0, line_px))
+    # place nécessaire selon le nombre réel de chiffres du numéro de chaque couleur (1-9 : un chiffre)
+    ndc = np.array([1 if c + 1 <= 9 else 2 for c in range(k + 1)])
+    needc = np.array([need_radius(int(d), fpx, line_px) for d in ndc])
+    # détails fins (lettres, fenêtres, yeux) : numéro réduit jusqu'à la taille mini plutôt que de perdre le détail
+    needminc = np.minimum(needc, [need_radius(int(d), DETAIL_MIN_PT * DPI / 72.0, line_px) for d in ndc])
     dark = np.zeros(k + 1, bool)
     dark[:k] = lab[:k, 0] < 22          # couleurs quasi noires (L* < 22)
     dark[k] = False
-    min_area = np.pi * need_radius(2, fpx, line_px) ** 2 * 1.3
+    minareac = np.pi * needc ** 2 * 1.3
     area = np.bincount(reg.ravel(), minlength=n)
     _x, _y, rad0, _b = _label_points(reg)
     # petits morceaux très foncés et isolés (pupille coupée par un reflet...) -> imprimés en noir
@@ -401,7 +402,7 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
         reg, col = _to_ink(reg, col, dt)
         _x, _y, rad0, _b = _label_points(reg)
     area = np.bincount(reg.ravel(), minlength=int(reg.max()) + 1)
-    reg, col = _merge(reg, col, area < min_area, protect=rad0 >= need_min, lab=lab)
+    reg, col = _merge(reg, col, area < minareac[col], protect=rad0 >= needminc[col], lab=lab)
 
     rr = line_px / 2.0 + 2.5
     reg, col = _open(reg, col, rr)
@@ -409,17 +410,17 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
         if it in (3, 6):
             reg, col = _open(reg, col, rr)
         xs, ys, rad, _b = _label_points(reg)
-        small = rad < need
+        small = rad < needc[col]
         small[INK] = False
         if not small.any():
             break
-        protect = rad >= need_min
+        protect = rad >= needminc[col]
         dark_tiny = np.zeros(len(col), bool)
         if dark_tiny.any():
             reg, col = _to_ink(reg, col, dark_tiny)
             continue
         if it >= 5:   # dernier recours : une zone où même le numéro réduit ne tient pas est fusionnée
-            small = rad < need_min
+            small = rad < needminc[col]
             small[INK] = False
             reg, col = _merge_force(reg, col, small, lab=lab)
         else:
@@ -432,7 +433,7 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     notink = (reg != INK).ravel()
     tot = np.bincount(orig.ravel(), weights=notink)
     kept = np.bincount(orig.ravel(), weights=same.ravel(), minlength=len(tot))
-    small_shape = tot < 25 * min_area
+    small_shape = tot < 25 * float(np.median(minareac))
     lost = ((kept < 0.4 * tot) | (small_shape & (kept < 0.8 * tot))) & (tot > 0)
     # petites formes proches de même couleur = un mot / un motif : si le groupe est surtout perdu, tout le groupe part
     gap = max(9, int(W * 0.012))
@@ -472,13 +473,13 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
         reg, col = _open(reg, col, rr)
     # dernières zones trop petites pour un numéro entier (enfermées par les traits du dessin) : remplies comme du trait
     xs, ys, rad, _b = _label_points(reg)
-    tiny = rad < need_min
+    tiny = rad < needminc[col]
     tiny[INK] = False
     if tiny.any():
         lab_map = np.where(tiny[reg], INK, reg)
         reg, col = _relabel(lab_map, col)
         xs, ys, rad, _b = _label_points(reg)
-        tiny = rad < need_min
+        tiny = rad < needminc[col]
         tiny[INK] = False
         if tiny.any():
             reg, col = _relabel(np.where(tiny[reg], INK, reg), col)
@@ -589,7 +590,7 @@ def font_px(res, i):
     """Taille uniforme ; réduite (75 % mini) uniquement si la zone est étroite. Le numéro ne touche jamais un trait."""
     f = res["font_px"]
     nd = len(str(int(res["col"][i]) + 1))
-    clear = res["rad"][i] - res["line_px"] / 2.0 - 5.0
+    clear = res["rad"][i] - res["line_px"] / 2.0 - 4.0
     fit = clear / HALF_DIAG[nd]
     return float(max(min(f, fit), 1.0))   # jamais plus grand que l'espace libre (>= 4,5 pt garanti par le moteur)
 
