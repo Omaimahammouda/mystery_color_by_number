@@ -103,7 +103,7 @@ with st.sidebar:
     line_mm = st.slider("Line width (mm)", 0.10, 0.50, 0.20, 0.05,
                         help="Épaisseur réelle des traits sur le livre imprimé")
     line_color = st.color_picker("Line color", "#6F6F6F")
-    keep_ink = st.toggle("Keep black outlines of the drawing", value=False,
+    keep_ink = st.toggle("Keep black outlines of the drawing", value=True,
                          help="ON = les fins traits noirs du dessin (bouche, yeux, contours) sont imprimés comme des lignes")
     st.divider()
     st.subheader("🔢 Numbers")
@@ -112,7 +112,7 @@ with st.sidebar:
     num_color = st.color_picker("Number color", "#2E2E2E")
     st.divider()
     st.subheader("Solution")
-    with_solution = st.toggle("Add the solution page", value=False,
+    with_solution = st.toggle("Add the solution page", value=True,
                               help="ON = une page solution en couleur après chaque page à colorier")
     st.divider()
     book_title = st.text_input("Book Title", "My Color by Number")

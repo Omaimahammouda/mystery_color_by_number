@@ -367,6 +367,58 @@ def _dark_details(col_map, palette, W, scale=1.0):
     return keep[comp]
 
 
+def _restore_details(arr, col_map, palette, W, H, cell):
+    """Petits détails (yeux, pupilles, reflets, fenêtres, lettres fines) que la réduction des couleurs à basse
+    résolution a effacés : on les retrouve sur l'image en pleine résolution et on les remet."""
+    rgbW = cv2.medianBlur(cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA), 5)
+    labW = cv2.cvtColor(rgbW, cv2.COLOR_RGB2LAB).astype(np.float32)
+    labP = cv2.cvtColor(palette[None].astype(np.uint8), cv2.COLOR_RGB2LAB)[0].astype(np.float32)
+    flat = labW.reshape(-1, 3)
+    lblF = np.empty(len(flat), np.int16)
+    for i in range(0, len(flat), 400000):
+        ch = flat[i:i + 400000]
+        lblF[i:i + 400000] = ((ch[:, None, :] - labP[None]) ** 2).sum(-1).argmin(1)
+    lblF = _smooth_upscale(lblF.reshape(H, W), len(palette), W, H, 1.6)
+    diff = lblF != col_map
+    comp = sk_label(np.where(diff, lblF.astype(np.int32) + 1, 0), background=0, connectivity=1)
+    n = int(comp.max()) + 1
+    if n <= 1:
+        return col_map
+    area = np.bincount(comp.ravel(), minlength=n)
+    from scipy.ndimage import find_objects
+    sl = find_objects(comp)
+    amin = (W / 2200.0) ** 2 * 120
+    amax = cell * cell * 2.0
+    keep = np.zeros(n, bool)
+    for i in range(1, n):
+        if sl[i - 1] is None or not (amin <= area[i] <= amax):
+            continue
+        ys, xs = sl[i - 1]
+        hh, ww = ys.stop - ys.start, xs.stop - xs.start
+        if area[i] / float(hh * ww) >= 0.35 and min(hh, ww) >= 7:
+            keep[i] = True
+    m = keep[comp]
+    return np.where(m, lblF, col_map).astype(col_map.dtype)
+
+
+def _dark_spots(arr, W, H, scale=1.0):
+    """Petites fenêtres / ouvertures sombres repérées directement sur l'image d'origine (avant réduction des
+    couleurs, qui les efface souvent)."""
+    g = cv2.cvtColor(cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    win = int(W / 2200.0 * 61) | 1
+    bg = cv2.medianBlur(g.astype(np.uint8), min(win, 255) | 1).astype(np.float32)
+    m = ((bg - g) > 40).astype(np.uint8)          # nettement plus foncé que son voisinage (échelle 0-255)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    n, lb, st, _ = cv2.connectedComponentsWithStats(m, 8)
+    amin = (W / 2200.0) ** 2 * 20
+    amax = (W / 2200.0) ** 2 * 900 * scale
+    a = st[:, cv2.CC_STAT_AREA]; w_ = st[:, cv2.CC_STAT_WIDTH]; h_ = st[:, cv2.CC_STAT_HEIGHT]
+    fill = a / np.maximum(w_ * h_, 1)
+    keep = (a >= amin) & (a <= amax) & (fill >= 0.45) & (np.maximum(w_, h_) <= 4 * np.maximum(np.minimum(w_, h_), 1))
+    keep[0] = False
+    return keep[lb]
+
+
 def _ink_mask(arr, W, H):
     """Vrais traits noirs du dessin seulement (contour de la bouche, des yeux...) : noir neutre, fin et allongé.
     Les zones simplement foncées et colorées (bleu nuit, vert sapin...) restent des zones à colorier."""
@@ -413,19 +465,31 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
 
 def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_pt, line_px, keep_ink, min_de):
     p = dict(LEVELS[level], k=n_colors)
-    img = _cover(img.convert("RGB"), box_w_px, box_h_px)
+    img = img.convert("RGB")            # image entière : jamais de recadrage (titres, bords gardés)
     W, H = _fit(img, box_w_px, box_h_px)
     arr = np.array(img)
     lbl_small, palette = _quantize(arr, p["k"], seed, min_de)
     k = len(palette)
     sigma = max(2.0, W / lbl_small.shape[1] * 2.2)
     col_map = _smooth_upscale(lbl_small, k, W, H, sigma)
+    col_map = _restore_details(arr, col_map, palette, W, H, LEVELS[level]["cell"])
     ink = _ink_mask(arr, W, H) if keep_ink else np.zeros((H, W), bool)
     dotm = np.zeros((H, W), bool)
     if p["dots"] > 0:
-        dd = _dark_details(col_map, palette, W, p["dots"])
+        dd = _dark_details(col_map, palette, W, p["dots"]) | _dark_spots(arr, W, H, p["dots"])
+        dd &= ~ink
+        if dd.any():
+            # couleur de chaque petit détail = couleur de palette la plus proche de sa couleur réelle
+            rgbW = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA).astype(np.float64)
+            ncd0, lcd0 = cv2.connectedComponents(dd.astype(np.uint8), connectivity=8)
+            cnt = np.bincount(lcd0.ravel(), minlength=ncd0).astype(np.float64)
+            mean = np.stack([np.bincount(lcd0.ravel(), weights=rgbW[..., c].ravel(), minlength=ncd0) for c in range(3)], 1) / np.maximum(cnt, 1)[:, None]
+            labp = rgb2lab(palette[None].astype(np.float64) / 255.0)[0]
+            labm = rgb2lab(np.clip(mean, 0, 255)[None] / 255.0)[0]
+            best = np.argmin(((labm[:, None, :] - labp[None]) ** 2).sum(-1), 1)
+            col_map = np.where(dd, best[lcd0], col_map).astype(col_map.dtype)
         if keep_ink:
-            ink |= dd
+            ink |= dd       # petites fenêtres trop petites pour un numéro : dessinées en contour fin
         else:
             # style concurrent : fenêtres / petits détails foncés = petites cases numérotées, agrandies juste
             # assez pour qu'un numéro y tienne (jamais de surface noire imprimée)
@@ -436,7 +500,7 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
                 ncd, lcd = cv2.connectedComponents(dd.astype(np.uint8), connectivity=8)
                 rin = np.zeros(ncd, np.float32)
                 np.maximum.at(rin, lcd.ravel(), dist.ravel())
-                grow = int(np.ceil(max(0.0, r_need - float(np.median(rin[1:]))))) + 1
+                grow = min(3, int(np.ceil(max(0.0, r_need - float(np.median(rin[1:]))))) + 1)
                 ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
                 lab_d = cv2.dilate(np.where(dd, col_map.astype(np.int32) + 1, 0).astype(np.uint16), ker)
                 dotm = lab_d > 0
@@ -671,7 +735,7 @@ def line_image(res, width_px=3, gray=70):
         small_i[1:] = st_i[1:, cv2.CC_STAT_AREA] <= (res["W"] / 2200.0) ** 2 * 900 * 1.6
         dots = small_i[lbl_i]                         # petits détails foncés : marques pleines
         ink = ink & ~dots
-        b |= dots
+        b |= dots & ~cv2.erode(dots.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)   # contour seulement
         sk = skeletonize(ink).astype(np.uint8)
         k3 = np.ones((3, 3), np.float32)
         for _ in range(10):                          # élagage des petites branches (« poils »)
