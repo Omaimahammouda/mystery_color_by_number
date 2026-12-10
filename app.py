@@ -100,16 +100,16 @@ with st.sidebar:
                "Exact = exactement ce nombre (si l'image a assez de couleurs différentes).")
     st.divider()
     st.subheader("✏️ Lines")
-    line_mm = st.slider("Line width (mm)", 0.15, 0.50, 0.30, 0.05,
+    line_mm = st.slider("Line width (mm)", 0.15, 0.50, 0.25, 0.05,
                         help="Épaisseur réelle des traits sur le livre imprimé")
-    line_color = st.color_picker("Line color", "#3A3A3A")
+    line_color = st.color_picker("Line color", "#555555")
     keep_ink = st.toggle("Keep black outlines of the drawing", value=True,
                          help="ON = les fins traits noirs du dessin (bouche, yeux, contours) sont imprimés comme des lignes")
     st.divider()
     st.subheader("🔢 Numbers")
-    num_pt = st.slider("Number size (pt)", 5.0, 12.0, 9.0, 0.5,
+    num_pt = st.slider("Number size (pt)", 5.0, 12.0, 7.0, 0.5,
                        help="Chaque numéro tient entier dans sa zone : aucun trait ne le touche.")
-    num_color = st.color_picker("Number color", "#000000")
+    num_color = st.color_picker("Number color", "#222222")
     st.divider()
     st.subheader("Solution")
     with_solution = st.toggle("Add the solution page", value=True,

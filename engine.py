@@ -10,10 +10,10 @@ from skimage.color import rgb2lab, lab2rgb, deltaE_ciede2000
 # Niveaux de détail : couleurs, taille des fragments (px @300dpi), police mini (pt)
 # Niveau de détail : taille des fragments (px @300 dpi) et taille mini des chiffres (pt)
 LEVELS = {
-    "Simple":   dict(cell=150),
-    "Medium":   dict(cell=118),
-    "Detailed": dict(cell=96),
-    "Expert":   dict(cell=80),
+    "Simple":   dict(cell=104),
+    "Medium":   dict(cell=84),
+    "Detailed": dict(cell=70),
+    "Expert":   dict(cell=58),
 }
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
@@ -131,32 +131,60 @@ def _smooth_upscale(lbl, k, W, H, sigma):
     return out
 
 
-def _cells(W, H, cell, seed=0):
-    """Fragments organiques : Voronoï sur grille jitterée + déformation douce."""
+def _cells(W, H, cell, seed=0, rgb=None, elong=2.1):
+    """Découpage « coups de pinceau » comme les livres concurrents : zones allongées dans le sens du dessin
+    (poils, contours), bords courbes, formes organiques. Zones plates : formes arrondies irrégulières."""
+    s = 0.5
+    w2, h2 = max(2, int(W * s)), max(2, int(H * s))
+    c2 = cell * s
     rng = np.random.default_rng(seed + 1)
-    xs = np.arange(cell / 2, W + cell, cell)
-    ys = np.arange(cell / 2, H + cell, cell * 0.87)
+    if rgb is not None:
+        g = cv2.cvtColor(cv2.resize(rgb, (w2, h2), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
+        gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+        sig = c2 * 0.7
+        jxx = cv2.GaussianBlur(gx * gx, (0, 0), sig)
+        jyy = cv2.GaussianBlur(gy * gy, (0, 0), sig)
+        jxy = cv2.GaussianBlur(gx * gy, (0, 0), sig)
+        th = 0.5 * np.arctan2(2 * jxy, jxx - jyy)
+        coh = np.clip(np.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / (jxx + jyy + 1e-6), 0, 1) ** 1.5
+    else:
+        th = np.zeros((h2, w2), np.float32)
+        coh = np.zeros((h2, w2), np.float32)
+    gn = max(2, int(max(w2, h2) / (c2 * 4)))
+    th_soft = cv2.resize(rng.uniform(-np.pi, np.pi, (gn, gn)).astype(np.float32), (w2, h2), interpolation=cv2.INTER_CUBIC)
+    th = np.where(coh > 0.2, th, th_soft)
+    e = 1.0 + (elong - 1.0) * np.clip(coh, 0.12, 1.0)
     pts = []
-    for j, y in enumerate(ys):
-        off = (cell / 2) if j % 2 else 0
-        for x in xs:
-            pts.append((x + off + rng.uniform(-.38, .38) * cell, y + rng.uniform(-.38, .38) * cell))
-    tree = cKDTree(np.array(pts))
-    gw, gh = max(2, W // int(cell * 1.6)), max(2, H // int(cell * 1.6))
-    nx = cv2.resize(rng.standard_normal((gh, gw)).astype(np.float32), (W, H), interpolation=cv2.INTER_CUBIC)
-    ny = cv2.resize(rng.standard_normal((gh, gw)).astype(np.float32), (W, H), interpolation=cv2.INTER_CUBIC)
-    amp = cell * 0.33
-    out = np.empty((H, W), np.int32)
-    xx = np.arange(W, dtype=np.float32)
-    step = max(1, 400000 // W)
-    for y0 in range(0, H, step):
-        y1 = min(H, y0 + step)
+    for j, y in enumerate(np.arange(c2 / 2, h2 + c2, c2 * 0.88)):
+        off = c2 * 0.45 if j % 2 else 0
+        for x in np.arange(c2 / 2 + off - c2, w2 + c2, c2):
+            pts.append((x + rng.uniform(-.38, .38) * c2, y + rng.uniform(-.38, .38) * c2))
+    pts = np.array(pts)
+    tree = cKDTree(pts)
+    gw = max(2, int(max(w2, h2) / (c2 * 1.4)))
+    nx = cv2.resize(rng.standard_normal((gw, gw)).astype(np.float32), (w2, h2), interpolation=cv2.INTER_CUBIC) * c2 * 0.22
+    ny = cv2.resize(rng.standard_normal((gw, gw)).astype(np.float32), (w2, h2), interpolation=cv2.INTER_CUBIC) * c2 * 0.22
+    out = np.empty((h2, w2), np.int32)
+    xx = np.arange(w2, dtype=np.float32)
+    step = max(1, 250000 // w2)
+    for y0 in range(0, h2, step):
+        y1 = min(h2, y0 + step)
         yy = np.arange(y0, y1, dtype=np.float32)
-        X = (xx[None, :] + nx[y0:y1] * amp).ravel()
-        Y = (yy[:, None] + ny[y0:y1] * amp).ravel()
-        _, idx = tree.query(np.column_stack([X, Y]), workers=-1)
-        out[y0:y1] = idx.reshape(y1 - y0, W)
-    return out
+        X = (xx[None, :] + nx[y0:y1]).ravel()
+        Y = (yy[:, None] + ny[y0:y1]).ravel()
+        _, idx = tree.query(np.column_stack([X, Y]), k=8, workers=-1)
+        dx = pts[idx, 0] - X[:, None]
+        dy = pts[idx, 1] - Y[:, None]
+        c = np.cos(th[y0:y1]).ravel()[:, None]
+        sn = np.sin(th[y0:y1]).ravel()[:, None]
+        u = dx * c + dy * sn
+        v = -dx * sn + dy * c
+        ev = e[y0:y1].ravel()[:, None]
+        d = (u * ev) ** 2 + (v / ev) ** 2
+        out[y0:y1] = idx[np.arange(len(idx)), d.argmin(1)].reshape(y1 - y0, w2)
+    out = cv2.medianBlur(out.astype(np.uint16), 5).astype(np.int32)       # bords propres
+    return cv2.resize(out.astype(np.float32), (W, H), interpolation=cv2.INTER_NEAREST).astype(np.int32)
 
 
 def _adjacency(reg, n):
@@ -301,7 +329,7 @@ def _ink_mask(arr, W, H):
         keep[1:] = (span >= max(40, W * 0.018)) & (a <= span * ks * 1.2)   # long et fin = un vrai trait
     m = keep[lbl]
     # bords lissés : les zones voisines ont des contours propres, sans « poils »
-    return cv2.GaussianBlur(m.astype(np.float32), (0, 0), 1.3) > 0.5
+    return cv2.GaussianBlur(m.astype(np.float32), (0, 0), 2.2) > 0.5
 
 
 def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="Medium", mystery=True,
@@ -337,7 +365,8 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     ink = _ink_mask(arr, W, H) if keep_ink else np.zeros((H, W), bool)
 
     if mystery:
-        cells = _cells(W, H, p["cell"], seed)
+        rgb_full = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA)
+        cells = _cells(W, H, p["cell"], seed, rgb=rgb_full)
         # les petites formes (fenêtres, petits motifs, yeux) restent entières : pas de fragments mystère dessus
         comp = sk_label(col_map.astype(np.int32) + 1, background=0, connectivity=1)
         carea = np.bincount(comp.ravel())
