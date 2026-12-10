@@ -102,14 +102,14 @@ with st.sidebar:
     st.subheader("✏️ Lines")
     line_mm = st.slider("Line width (mm)", 0.10, 0.50, 0.20, 0.05,
                         help="Épaisseur réelle des traits sur le livre imprimé")
-    line_color = st.color_picker("Line color", "#ADADAD")
+    line_color = st.color_picker("Line color", "#6F6F6F")
     keep_ink = st.toggle("Keep black outlines of the drawing", value=True,
                          help="ON = les fins traits noirs du dessin (bouche, yeux, contours) sont imprimés comme des lignes")
     st.divider()
     st.subheader("🔢 Numbers")
-    num_pt = st.slider("Number size (pt)", 4.0, 12.0, 5.5, 0.5,
+    num_pt = st.slider("Number size (pt)", 4.0, 12.0, 5.0, 0.5,
                        help="Chaque numéro tient entier dans sa zone : aucun trait ne le touche.")
-    num_color = st.color_picker("Number color", "#6E6E6E")
+    num_color = st.color_picker("Number color", "#2E2E2E")
     st.divider()
     st.subheader("Solution")
     with_solution = st.toggle("Add the solution page", value=True,

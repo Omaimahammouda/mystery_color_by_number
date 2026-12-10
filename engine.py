@@ -10,10 +10,13 @@ from skimage.color import rgb2lab, lab2rgb, deltaE_ciede2000
 # Niveaux de détail : couleurs, taille des fragments (px @300dpi), police mini (pt)
 # Niveau de détail : taille des fragments (px @300 dpi) et taille mini des chiffres (pt)
 LEVELS = {
-    "Simple":   dict(cell=92),     # ~ 700 zones
-    "Medium":   dict(cell=74),     # ~ 1 100 zones
-    "Detailed": dict(cell=60),     # ~ 1 700 zones
-    "Expert":   dict(cell=50),     # ~ 2 400 zones (densité des livres concurrents)
+    # cell : taille des fragments ; detail_pt : numéro mini dans une zone fine ; dots : petits détails foncés gardés ;
+    # de : écart mini entre deux couleurs (plus petit = plus de nuances gardées)
+    # les petits détails foncés (fenêtres...) sont gardés à TOUS les niveaux
+    "Simple":   dict(cell=80, detail_pt=4.5, dots=1.0, de=10.0),   # zones plus grandes, moins de nuances
+    "Medium":   dict(cell=64, detail_pt=4.5, dots=1.2, de=8.0),
+    "Detailed": dict(cell=52, detail_pt=4.0, dots=1.4, de=7.0),    # densité des livres concurrents
+    "Expert":   dict(cell=44, detail_pt=4.0, dots=1.8, de=5.5),    # encore plus fin, toutes les nuances
 }
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
@@ -310,6 +313,42 @@ def _label_points(reg):
     return xs, ys, rad, b
 
 
+def _dark_details(col_map, palette, W, scale=1.0):
+    """Tout petits détails plus foncés que leur entourage (fenêtres, portes, hublots...) : trop petits pour un
+    numéro lisible, ils sont imprimés comme de petites marques pleines au lieu de disparaître."""
+    L = rgb2lab(palette[None, :, :].astype(np.float64) / 255.0)[0][:, 0]
+    comp = sk_label(col_map.astype(np.int32) + 1, background=0, connectivity=1)
+    n = int(comp.max()) + 1
+    area = np.bincount(comp.ravel(), minlength=n)
+    amax = (W / 2200.0) ** 2 * 900 * scale               # ~ 1,5 mm² sur la page (plus en Expert)
+    cand = (area >= 12) & (area <= amax)
+    if not cand.any():
+        return np.zeros(col_map.shape, bool)
+    m = cand[comp]
+    ring = cv2.dilate(m.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & ~m
+    Lpix = L[col_map]
+    inner = np.bincount(comp.ravel(), weights=(Lpix * m).ravel(), minlength=n) / np.maximum(area, 1)
+    # luminosité moyenne de l'entourage de chaque petit détail
+    lab_r = cv2.dilate((comp * m).astype(np.float32), np.ones((5, 5), np.uint8)).astype(np.int64)
+    rs = np.bincount(lab_r[ring].ravel(), weights=Lpix[ring].ravel(), minlength=n)
+    rc = np.bincount(lab_r[ring].ravel(), minlength=n)
+    outer = rs / np.maximum(rc, 1)
+    keep = cand & (rc > 0) & (outer - inner >= 18)
+    # seulement des formes compactes (fenêtre, hublot, porte) : pas des morceaux de contour allongés
+    from scipy.ndimage import find_objects
+    sl = find_objects(comp)
+    for i in np.nonzero(keep)[0]:
+        if i == 0 or i - 1 >= len(sl) or sl[i - 1] is None:
+            keep[i] = False
+            continue
+        ys, xs = sl[i - 1]
+        hh, ww = ys.stop - ys.start, xs.stop - xs.start
+        fill = area[i] / float(hh * ww)
+        if fill < 0.45 or max(hh, ww) > 3.5 * max(1, min(hh, ww)):
+            keep[i] = False
+    return keep[comp]
+
+
 def _ink_mask(arr, W, H):
     """Vrais traits noirs du dessin seulement (contour de la bouche, des yeux...) : noir neutre, fin et allongé.
     Les zones simplement foncées et colorées (bleu nuit, vert sapin...) restent des zones à colorier."""
@@ -337,7 +376,8 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
     """exact=False : couleurs détectées, les teintes presque identiques sont fusionnées (jamais de doublon).
     exact=True : on vise exactement n_colors couleurs sur la page."""
     if not exact:
-        return _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_pt, line_px, keep_ink, MIN_DE)
+        return _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_pt, line_px, keep_ink,
+                             LEVELS[level]["de"])
     k_try, best = n_colors, None
     for _ in range(4):
         r = _process_once(img, box_w_px, box_h_px, k_try, level, mystery, seed, num_pt, line_px, keep_ink, 2.0)
@@ -363,6 +403,8 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     sigma = max(2.0, W / lbl_small.shape[1] * 2.2)
     col_map = _smooth_upscale(lbl_small, k, W, H, sigma)
     ink = _ink_mask(arr, W, H) if keep_ink else np.zeros((H, W), bool)
+    if p["dots"] > 0:
+        ink |= _dark_details(col_map, palette, W, p["dots"])
 
     if mystery:
         rgb_full = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA)
@@ -389,7 +431,7 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     ndc = np.array([1 if c + 1 <= 9 else 2 for c in range(k + 1)])
     needc = np.array([need_radius(int(d), fpx, line_px) for d in ndc])
     # détails fins (lettres, fenêtres, yeux) : numéro réduit jusqu'à la taille mini plutôt que de perdre le détail
-    needminc = np.minimum(needc, [need_radius(int(d), DETAIL_MIN_PT * DPI / 72.0, line_px) for d in ndc])
+    needminc = np.minimum(needc, [need_radius(int(d), min(p["detail_pt"], num_pt) * DPI / 72.0, line_px) for d in ndc])
     dark = np.zeros(k + 1, bool)
     dark[:k] = lab[:k, 0] < 22          # couleurs quasi noires (L* < 22)
     dark[k] = False
@@ -568,6 +610,12 @@ def line_image(res, width_px=3, gray=70):
     ink = res["pix"] == 255
     if ink.any():
         b &= ~ink                                   # contours fermés + ligne centrale des traits du dessin
+        n_i, lbl_i, st_i, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), 8)
+        small_i = np.zeros(n_i, bool)
+        small_i[1:] = st_i[1:, cv2.CC_STAT_AREA] <= (res["W"] / 2200.0) ** 2 * 900 * 1.6
+        dots = small_i[lbl_i]                         # petits détails foncés : marques pleines
+        ink = ink & ~dots
+        b |= dots
         sk = skeletonize(ink).astype(np.uint8)
         k3 = np.ones((3, 3), np.float32)
         for _ in range(10):                          # élagage des petites branches (« poils »)
