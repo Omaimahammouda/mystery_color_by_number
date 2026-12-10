@@ -13,10 +13,10 @@ LEVELS = {
     # cell : taille des fragments ; detail_pt : numéro mini dans une zone fine ; dots : petits détails foncés gardés ;
     # de : écart mini entre deux couleurs (plus petit = plus de nuances gardées)
     # les petits détails foncés (fenêtres...) sont gardés à TOUS les niveaux
-    "Simple":   dict(cell=80, detail_pt=4.5, dots=1.0, de=10.0),   # zones plus grandes, moins de nuances
-    "Medium":   dict(cell=64, detail_pt=4.5, dots=1.2, de=8.0),
-    "Detailed": dict(cell=52, detail_pt=4.0, dots=1.4, de=7.0),    # densité des livres concurrents
-    "Expert":   dict(cell=44, detail_pt=4.0, dots=1.8, de=5.5),    # encore plus fin, toutes les nuances
+    "Simple":   dict(cell=74, detail_pt=4.5, dots=1.0, de=10.0),   # zones plus grandes, moins de nuances
+    "Medium":   dict(cell=60, detail_pt=4.5, dots=1.2, de=8.0),
+    "Detailed": dict(cell=47, detail_pt=4.0, dots=1.4, de=7.0),    # densité des livres concurrents
+    "Expert":   dict(cell=40, detail_pt=4.0, dots=1.8, de=5.5),    # encore plus fin, toutes les nuances
 }
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
@@ -36,6 +36,24 @@ def _fit(img, box_w, box_h):
     w, h = img.size
     s = min(box_w / w, box_h / h)
     return max(1, int(w * s)), max(1, int(h * s))
+
+
+def _cover(img, box_w, box_h, max_crop=0.22):
+    """Comme les concurrents : l'image remplit tout le cadre rectangulaire (recadrage centré léger).
+    Si le recadrage enlèverait trop de l'image, on garde l'image entière."""
+    w, h = img.size
+    ra, rb = w / h, box_w / box_h
+    if ra > rb:
+        nw = int(round(h * rb))
+        if 1 - nw / w > max_crop:
+            return img
+        x0 = (w - nw) // 2
+        return img.crop((x0, 0, x0 + nw, h))
+    nh = int(round(w / rb))
+    if 1 - nh / h > max_crop:
+        return img
+    y0 = (h - nh) // 2
+    return img.crop((0, y0, w, y0 + nh))
 
 
 def _quantize(img_rgb, k, seed=0, min_de=None):
@@ -395,7 +413,7 @@ def process(img: Image.Image, box_w_px: int, box_h_px: int, n_colors=16, level="
 
 def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_pt, line_px, keep_ink, min_de):
     p = dict(LEVELS[level], k=n_colors)
-    img = img.convert("RGB")
+    img = _cover(img.convert("RGB"), box_w_px, box_h_px)
     W, H = _fit(img, box_w_px, box_h_px)
     arr = np.array(img)
     lbl_small, palette = _quantize(arr, p["k"], seed, min_de)
@@ -403,12 +421,30 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     sigma = max(2.0, W / lbl_small.shape[1] * 2.2)
     col_map = _smooth_upscale(lbl_small, k, W, H, sigma)
     ink = _ink_mask(arr, W, H) if keep_ink else np.zeros((H, W), bool)
+    dotm = np.zeros((H, W), bool)
     if p["dots"] > 0:
-        ink |= _dark_details(col_map, palette, W, p["dots"])
+        dd = _dark_details(col_map, palette, W, p["dots"])
+        if keep_ink:
+            ink |= dd
+        else:
+            # style concurrent : fenêtres / petits détails foncés = petites cases numérotées, agrandies juste
+            # assez pour qu'un numéro y tienne (jamais de surface noire imprimée)
+            fmin = min(p["detail_pt"], num_pt) * DPI / 72.0
+            r_need = need_radius(2, fmin, line_px)
+            if dd.any():
+                dist = cv2.distanceTransform(dd.astype(np.uint8), cv2.DIST_L2, 3)
+                ncd, lcd = cv2.connectedComponents(dd.astype(np.uint8), connectivity=8)
+                rin = np.zeros(ncd, np.float32)
+                np.maximum.at(rin, lcd.ravel(), dist.ravel())
+                grow = int(np.ceil(max(0.0, r_need - float(np.median(rin[1:]))))) + 1
+                ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+                lab_d = cv2.dilate(np.where(dd, col_map.astype(np.int32) + 1, 0).astype(np.uint16), ker)
+                dotm = lab_d > 0
+                col_map = np.where(dotm, lab_d.astype(np.int32) - 1, col_map).astype(col_map.dtype)
 
     if mystery:
         rgb_full = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA)
-        cells = _cells(W, H, p["cell"], seed, rgb=rgb_full)
+        cells = _cells(W, H, p["cell"], seed, rgb=rgb_full, elong=1.2)
         # les petites formes (fenêtres, petits motifs, yeux) restent entières : pas de fragments mystère dessus
         comp = sk_label(col_map.astype(np.int32) + 1, background=0, connectivity=1)
         carea = np.bincount(comp.ravel())
@@ -444,7 +480,13 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
         reg, col = _to_ink(reg, col, dt)
         _x, _y, rad0, _b = _label_points(reg)
     area = np.bincount(reg.ravel(), minlength=int(reg.max()) + 1)
-    reg, col = _merge(reg, col, area < minareac[col], protect=rad0 >= needminc[col], lab=lab)
+    def _isdot(reg_):
+        a_ = np.bincount(reg_.ravel(), minlength=int(reg_.max()) + 1)
+        d_ = np.bincount(reg_.ravel(), weights=dotm.ravel().astype(np.float64), minlength=len(a_))
+        o = d_ / np.maximum(a_, 1) > 0.6
+        o[INK] = False
+        return o
+    reg, col = _merge(reg, col, area < minareac[col], protect=(rad0 >= needminc[col]) | _isdot(reg), lab=lab)
 
     rr = line_px / 2.0 + 2.5
     reg, col = _open(reg, col, rr)
@@ -456,13 +498,14 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
         small[INK] = False
         if not small.any():
             break
-        protect = rad >= needminc[col]
+        isd = _isdot(reg)
+        protect = (rad >= needminc[col]) | isd
         dark_tiny = np.zeros(len(col), bool)
         if dark_tiny.any():
             reg, col = _to_ink(reg, col, dark_tiny)
             continue
         if it >= 5:   # dernier recours : une zone où même le numéro réduit ne tient pas est fusionnée
-            small = rad < needminc[col]
+            small = (rad < needminc[col]) 
             small[INK] = False
             reg, col = _merge_force(reg, col, small, lab=lab)
         else:
@@ -517,6 +560,19 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     xs, ys, rad, _b = _label_points(reg)
     tiny = rad < needminc[col]
     tiny[INK] = False
+    if tiny.any() and not keep_ink:
+        # style concurrent : aucune surface noire -> la petite zone rejoint la zone voisine la plus proche
+        from scipy.ndimage import distance_transform_edt
+        for _ in range(2):
+            m = tiny[reg]
+            valid = ~m & (reg != INK)
+            _, (iy, ix) = distance_transform_edt(~valid, return_indices=True)
+            reg, col = _relabel(np.where(m, reg[iy, ix], reg), col)
+            xs, ys, rad, _b = _label_points(reg)
+            tiny = rad < needminc[col]
+            tiny[INK] = False
+            if not tiny.any():
+                break
     if tiny.any():
         lab_map = np.where(tiny[reg], INK, reg)
         reg, col = _relabel(lab_map, col)
