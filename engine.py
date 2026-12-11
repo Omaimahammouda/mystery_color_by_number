@@ -15,8 +15,8 @@ LEVELS = {
     # les petits détails foncés (fenêtres...) sont gardés à TOUS les niveaux
     "Simple":   dict(cell=74, detail_pt=4.5, dots=1.0, de=10.0),   # zones plus grandes, moins de nuances
     "Medium":   dict(cell=60, detail_pt=4.5, dots=1.2, de=8.0),
-    "Detailed": dict(cell=47, detail_pt=4.0, dots=1.4, de=7.0),    # densité des livres concurrents
-    "Expert":   dict(cell=40, detail_pt=4.0, dots=1.8, de=5.5),    # encore plus fin, toutes les nuances
+    "Detailed": dict(cell=47, detail_pt=3.5, dots=1.4, de=7.0),    # densité des livres concurrents
+    "Expert":   dict(cell=40, detail_pt=3.2, dots=1.8, de=5.5),    # encore plus fin, toutes les nuances
 }
 # Demi-diagonale du cadre d'un numéro (police DejaVu Sans), en fraction de la taille de police
 HALF_DIAG = {1: 0.50, 2: 0.74}
@@ -367,6 +367,20 @@ def _dark_details(col_map, palette, W, scale=1.0):
     return keep[comp]
 
 
+def _full_labels(arr, palette, W, H):
+    """Chaque pixel de l'image en pleine résolution reçoit la couleur de palette la plus proche :
+    les formes suivent exactement le dessin d'origine. Lissage léger pour des bords nets sans liserés."""
+    rgbW = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA)
+    rgbW = cv2.bilateralFilter(rgbW, 7, 30, 5)
+    labW = cv2.cvtColor(rgbW, cv2.COLOR_RGB2LAB).astype(np.float32).reshape(-1, 3)
+    labP = cv2.cvtColor(palette[None].astype(np.uint8), cv2.COLOR_RGB2LAB)[0].astype(np.float32)
+    lbl = np.empty(len(labW), np.int16)
+    for i in range(0, len(labW), 400000):
+        ch = labW[i:i + 400000]
+        lbl[i:i + 400000] = ((ch[:, None, :] - labP[None]) ** 2).sum(-1).argmin(1)
+    return _smooth_upscale(lbl.reshape(H, W), len(palette), W, H, 1.8)
+
+
 def _restore_details(arr, col_map, palette, W, H, cell):
     """Petits détails (yeux, pupilles, reflets, fenêtres, lettres fines) que la réduction des couleurs à basse
     résolution a effacés : on les retrouve sur l'image en pleine résolution et on les remet."""
@@ -471,8 +485,7 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     lbl_small, palette = _quantize(arr, p["k"], seed, min_de)
     k = len(palette)
     sigma = max(2.0, W / lbl_small.shape[1] * 2.2)
-    col_map = _smooth_upscale(lbl_small, k, W, H, sigma)
-    col_map = _restore_details(arr, col_map, palette, W, H, LEVELS[level]["cell"])
+    col_map = _full_labels(arr, palette, W, H)   # formes exactes de l'image (yeux, pupilles, reflets, texte)
     ink = _ink_mask(arr, W, H) if keep_ink else np.zeros((H, W), bool)
     dotm = np.zeros((H, W), bool)
     if p["dots"] > 0:
