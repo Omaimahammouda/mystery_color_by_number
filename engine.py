@@ -56,6 +56,15 @@ def _cover(img, box_w, box_h, max_crop=0.22):
     return img.crop((0, y0, w, y0 + nh))
 
 
+def _nearest(X, C, chunk=60000):
+    """Indice du centre le plus proche, par morceaux (mémoire limitée sur Streamlit Cloud)."""
+    X = np.asarray(X, np.float32); C = np.asarray(C, np.float32)
+    out = np.empty(len(X), np.int32)
+    for i in range(0, len(X), chunk):
+        out[i:i + chunk] = ((X[i:i + chunk, None, :] - C[None]) ** 2).sum(-1).argmin(1)
+    return out
+
+
 def _quantize(img_rgb, k, seed=0, min_de=None):
     min_de = MIN_DE if min_de is None else min_de
     """Palette fidèle : beaucoup de couleurs d'abord, puis fusion des plus proches.
@@ -70,8 +79,7 @@ def _quantize(img_rgb, k, seed=0, min_de=None):
     k0 = min(max(48, k + 16), len(np.unique(np.round(samp), axis=0)))
     km = KMeans(n_clusters=k0, n_init=2, random_state=seed).fit(samp)
     C = km.cluster_centers_.copy()
-    d = ((lab[:, None, :] - C[None, :, :]) ** 2).sum(-1)
-    lbl = d.argmin(1)
+    lbl = _nearest(lab, C)
     n = np.bincount(lbl, minlength=len(C)).astype(float)
     tot = n.sum()
     centers = [C[i] for i in range(len(C)) if n[i] > 0]
@@ -105,8 +113,7 @@ def _quantize(img_rgb, k, seed=0, min_de=None):
         counts[bi] = ca + cb
         del centers[bj], counts[bj]
     centers = np.array(centers)
-    d = ((lab[:, None, :] - centers[None, :, :]) ** 2).sum(-1)
-    lab_lbl = d.argmin(1).reshape(small.shape[:2])
+    lab_lbl = _nearest(lab, centers).reshape(small.shape[:2])
     kk = len(centers)
     order = np.argsort(-centers[:, 0])            # 1 = la plus claire
     remap = np.empty(kk, int)
@@ -209,10 +216,12 @@ def _cells(W, H, cell, seed=0, rgb=None, elong=1.45):
 
 
 def _adjacency(reg, n):
-    a = np.concatenate([reg[:, 1:].ravel(), reg[1:, :].ravel()]).astype(np.int64)
-    b = np.concatenate([reg[:, :-1].ravel(), reg[:-1, :].ravel()]).astype(np.int64)
-    m = a != b
-    a, b = a[m], b[m]
+    # seulement les pixels de frontière (peu de mémoire sur Streamlit Cloud)
+    mh = reg[:, 1:] != reg[:, :-1]
+    mv = reg[1:, :] != reg[:-1, :]
+    a = np.concatenate([reg[:, 1:][mh], reg[1:, :][mv]]).astype(np.int64)
+    b = np.concatenate([reg[:, :-1][mh], reg[:-1, :][mv]]).astype(np.int64)
+    del mh, mv
     key = np.concatenate([a * n + b, b * n + a])
     u, cnt = np.unique(key, return_counts=True)
     src, dst = u // n, u % n
@@ -282,17 +291,19 @@ def _open(reg, col, rr):
     core = dist > rr
     if not core.any():
         return reg, col
-    _, (iy, ix) = distance_transform_edt(~core, return_indices=True)
+    iy, ix = distance_transform_edt(~core, return_distances=False, return_indices=True)
     lab = reg[iy, ix]
+    del iy, ix, dist, core, b
     lab[ink] = INK
     return _relabel(lab, col)
 
 
 def _relabel(lab, col):
     """Composantes connexes ; l'encre garde l'identifiant 0, les zones 1..n."""
-    comb = lab.astype(np.int64)
+    comb = lab.astype(np.int32)
     comb[lab == INK] = -1
     new = sk_label(comb, background=-1, connectivity=1).astype(np.int32)   # encre -> 0
+    del comb
     n = int(new.max()) + 1
     ncol = np.zeros(n, np.int16)
     ncol[new.ravel()] = col[lab.ravel()]
@@ -375,9 +386,7 @@ def _full_labels(arr, palette, W, H):
     labW = cv2.cvtColor(rgbW, cv2.COLOR_RGB2LAB).astype(np.float32).reshape(-1, 3)
     labP = cv2.cvtColor(palette[None].astype(np.uint8), cv2.COLOR_RGB2LAB)[0].astype(np.float32)
     lbl = np.empty(len(labW), np.int16)
-    for i in range(0, len(labW), 400000):
-        ch = labW[i:i + 400000]
-        lbl[i:i + 400000] = ((ch[:, None, :] - labP[None]) ** 2).sum(-1).argmin(1)
+    lbl[:] = _nearest(labW, labP)
     return _smooth_upscale(lbl.reshape(H, W), len(palette), W, H, 1.8)
 
 
@@ -518,6 +527,7 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
                 lab_d = cv2.dilate(np.where(dd, col_map.astype(np.int32) + 1, 0).astype(np.uint16), ker)
                 dotm = lab_d > 0
                 col_map = np.where(dotm, lab_d.astype(np.int32) - 1, col_map).astype(col_map.dtype)
+                del dist, lcd, lab_d
 
     if mystery:
         rgb_full = cv2.resize(arr, (W, H), interpolation=cv2.INTER_AREA)
@@ -531,7 +541,11 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
     else:
         comb = col_map.astype(np.int64)
     comb[ink] = -1
+    if mystery:
+        del rgb_full, cells, comp, carea, small_comp
     reg = sk_label(comb, background=-1, connectivity=1).astype(np.int32)    # encre -> 0, zones 1..n
+    del comb
+    import gc as _gc; _gc.collect()
     n = int(reg.max()) + 1
     col = np.zeros(n, np.int16)
     col[reg.ravel()] = col_map.ravel()
@@ -629,7 +643,7 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
             from scipy.ndimage import distance_transform_edt
             m = bad2[reg]
             valid = ~m & (reg != INK)
-            _, (iy, ix) = distance_transform_edt(~valid, return_indices=True)
+            iy, ix = distance_transform_edt(~valid, return_distances=False, return_indices=True)
             fill = reg[iy, ix]
             reg, col = _relabel(np.where(m, fill, reg), col)
         reg, col = _open(reg, col, rr)
@@ -643,7 +657,7 @@ def _process_once(img, box_w_px, box_h_px, n_colors, level, mystery, seed, num_p
         for _ in range(2):
             m = tiny[reg]
             valid = ~m & (reg != INK)
-            _, (iy, ix) = distance_transform_edt(~valid, return_indices=True)
+            iy, ix = distance_transform_edt(~valid, return_distances=False, return_indices=True)
             reg, col = _relabel(np.where(m, reg[iy, ix], reg), col)
             xs, ys, rad, _b = _label_points(reg)
             tiny = rad < needminc[col]
